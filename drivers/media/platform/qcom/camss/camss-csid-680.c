@@ -411,7 +411,7 @@ static irqreturn_t csid_isr(int irq, void *dev)
 			writel(val, csid->base + CSID_CSI2_RDIN_IRQ_CLEAR(i));
 
 		if (val & CSID_CSI2_RDIN_INFO_INPUT_SOF)
-			csid_sof_event(csid, i);
+			csid_sof_event(csid, i, 0);
 
 		if (val & CSID_CSI2_RDIN_RUP_DONE)
 			csid_rup_complete(csid, i);

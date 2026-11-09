@@ -304,7 +304,7 @@ static irqreturn_t csid_isr(int irq, void *dev)
 			writel(val, csid->base + CSID_CSI2_RDIN_IRQ_CLEAR(i));
 
 			if (val & INFO_INPUT_SOF_IRQ)
-				csid_sof_event(csid, i);
+				csid_sof_event(csid, i, 0);
 
 			if (val & RUP_DONE_IRQ_STATUS)
 				/* clear the reg update bit */

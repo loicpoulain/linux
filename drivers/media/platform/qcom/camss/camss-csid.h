@@ -252,13 +252,37 @@ u32 csid_src_pad_code(struct csid_device *csid, u32 sink_code,
 		      unsigned int match_format_idx, u32 match_code);
 
 /*
+ * csid_timestamp_decode - Decode a timestamp latched by the CSID
+ * @lo: Low word of the timestamp register pair
+ * @hi: High word of the timestamp register pair
+ *
+ * The CSID stores the latched counter value Gray coded, split over two
+ * registers.
+ *
+ * Return the decoded 56-bit counter value
+ */
+u64 csid_timestamp_decode(u32 lo, u32 hi);
+
+/*
+ * csid_timestamp_to_monotonic - Put a CSID timestamp on the CLOCK_MONOTONIC
+ *                               timebase
+ * @ticks: Decoded counter value, as returned by csid_timestamp_decode()
+ *
+ * Return the CLOCK_MONOTONIC time, in nanoseconds, at which @ticks was latched,
+ * or 0 if the counter cannot be correlated with CLOCK_MONOTONIC.
+ */
+u64 csid_timestamp_to_monotonic(u64 ticks);
+
+/*
  * csid_sof_event - Track SOF generate V4L2_EVENT_FRAME_SYNC
  * @csid: CSID device
  * @id: CSID src-stream ID
+ * @ts: CLOCK_MONOTONIC time of the SOF in nanoseconds, 0 if unknown, in which
+ *	case the time the event is queued is used instead
  *
  *  Called from the CSID interrupt handler on SOF of the path driving the event.
  */
-void csid_sof_event(struct csid_device *csid, unsigned int id);
+void csid_sof_event(struct csid_device *csid, unsigned int id, u64 ts);
 
 /*
  * csid_get_sof_seq - Get a pointer to the SOF frame sequence variable.

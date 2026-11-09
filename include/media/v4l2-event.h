@@ -106,6 +106,24 @@ int v4l2_event_dequeue(struct v4l2_fh *fh, struct v4l2_event *event,
 void v4l2_event_queue(struct video_device *vdev, const struct v4l2_event *ev);
 
 /**
+ * v4l2_event_queue_ts - Queue events to video device with a known timestamp.
+ *
+ * @vdev: pointer to &struct video_device
+ * @ev: pointer to &struct v4l2_event
+ * @ts: CLOCK_MONOTONIC time of the event in nanoseconds, 0 to use the
+ *	current time
+ *
+ * Same as v4l2_event_queue(), for drivers whose hardware timestamps the event
+ * more accurately than the moment the driver gets to handle it.
+ *
+ * .. note::
+ *    The driver's only responsibility is to fill in the type and the data
+ *    fields. The other fields will be filled in by V4L2.
+ */
+void v4l2_event_queue_ts(struct video_device *vdev, const struct v4l2_event *ev,
+			 u64 ts);
+
+/**
  * v4l2_event_queue_fh - Queue events to video device.
  *
  * @fh: pointer to &struct v4l2_fh

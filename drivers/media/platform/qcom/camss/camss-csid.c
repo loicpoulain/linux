@@ -8,14 +8,17 @@
  * Copyright (C) 2015-2018 Linaro Ltd.
  */
 #include <linux/clk.h>
+#include <linux/clocksource_ids.h>
 #include <linux/completion.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/kernel.h>
+#include <linux/math64.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
 #include <linux/regulator/consumer.h>
+#include <linux/timekeeping.h>
 #include <media/media-entity.h>
 #include <media/mipi-csi2.h>
 #include <media/v4l2-device.h>
@@ -36,6 +39,16 @@
 #define		HW_VERSION_GENERATION	28
 
 #define LANE_CFG_BITWIDTH 4
+
+/*
+ * The CSID latches the global timestamp counter on SOF and EOF. That counter is
+ * the ARM architected counter, 56 bit wide and ticking at 19.2 MHz, and the
+ * latched value is stored Gray coded.
+ */
+#define CSID_TIMESTAMP_WIDTH	56
+#define CSID_TIMESTAMP_MASK	GENMASK_ULL(CSID_TIMESTAMP_WIDTH - 1, 0)
+#define CSID_TIMESTAMP_NS_MUL	10000	/* NSEC_PER_SEC / 19.2 MHz, reduced */
+#define CSID_TIMESTAMP_NS_DIV	192
 
 #define MSM_CSID_NAME "msm_csid"
 
@@ -1369,7 +1382,50 @@ atomic_t *csid_get_sof_seq(struct media_pad *pad)
 	return &csid->sof_seq[pad->index - MSM_CSID_PAD_FIRST_SRC];
 }
 
-void csid_sof_event(struct csid_device *csid, unsigned int id)
+u64 csid_timestamp_decode(u32 lo, u32 hi)
+{
+	u64 gray = (((u64)hi << 32) | lo) & CSID_TIMESTAMP_MASK;
+
+	/* Gray to binary is the prefix XOR, six steps cover the 56 bits */
+	gray ^= gray >> 32;
+	gray ^= gray >> 16;
+	gray ^= gray >> 8;
+	gray ^= gray >> 4;
+	gray ^= gray >> 2;
+	gray ^= gray >> 1;
+
+	return gray;
+}
+
+static u64 csid_timestamp_to_ns(u64 ticks)
+{
+	return mul_u64_u32_div(ticks, CSID_TIMESTAMP_NS_MUL,
+			       CSID_TIMESTAMP_NS_DIV);
+}
+
+u64 csid_timestamp_to_monotonic(u64 ticks)
+{
+	struct system_time_snapshot snap;
+	u64 delta;
+
+	ktime_get_snapshot_id(CLOCK_MONOTONIC, &snap);
+
+	/*
+	 * Translating requires reading the very counter the CSID latched from.
+	 * If timekeeping is driven by something else there is nothing to
+	 * correlate against, so let the caller fall back to the time the
+	 * interrupt was handled.
+	 */
+	if (!snap.valid || snap.cs_id != CSID_ARM_ARCH_COUNTER)
+		return 0;
+
+	/* How long ago, in counter ticks, the timestamp was latched */
+	delta = (snap.cycles - ticks) & CSID_TIMESTAMP_MASK;
+
+	return ktime_to_ns(snap.systime) - csid_timestamp_to_ns(delta);
+}
+
+void csid_sof_event(struct csid_device *csid, unsigned int id, u64 ts)
 {
 	struct v4l2_event event = {
 		.type = V4L2_EVENT_FRAME_SYNC,
@@ -1379,7 +1435,7 @@ void csid_sof_event(struct csid_device *csid, unsigned int id)
 	};
 
 	if (atomic_read(&csid->frame_sync_users[id]))
-		v4l2_event_queue(csid->subdev.devnode, &event);
+		v4l2_event_queue_ts(csid->subdev.devnode, &event, ts);
 }
 
 static const struct v4l2_subdev_core_ops csid_core_ops = {

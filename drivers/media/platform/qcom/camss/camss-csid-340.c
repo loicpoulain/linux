@@ -57,9 +57,23 @@
 #define		CSID_CFG0_DTID_MASK			GENMASK(28, 27)
 #define		CSID_CFG0_ENABLE			BIT(31)
 
+#define CSID_CFG1(iface)					(0x204 + 0x100 * (iface))
+#define		CSID_CFG1_TIMESTAMP_STB_SEL		GENMASK(1, 0)
+#define		CSID_CFG1_TIMESTAMP_STB_POST_IRQ	2
+#define		CSID_CFG1_MIN_HBI			GENMASK(7, 4)
+#define		CSID_CFG1_MIN_HBI_DEFAULT		4
+
 #define CSID_CTRL(iface)					(0x208 + 0x100 * (iface))
 #define CSID_CTRL_HALT_AT_FRAME_BOUNDARY		0
 #define CSID_CTRL_RESUME_AT_FRAME_BOUNDARY		1
+
+/*
+ * SOF timestamp of the most recent frame, a pair of registers holding a Gray
+ * coded 56-bit counter value, 32 bits in the first and the remaining 24 in the
+ * second.
+ */
+#define CSID_TIMESTAMP_CURR0_SOF(iface)				(0x290 + 0x100 * (iface))
+#define CSID_TIMESTAMP_CURR1_SOF(iface)				(0x294 + 0x100 * (iface))
 
 enum csid_iface {
 	CSID_IFACE_PIX,
@@ -135,11 +149,21 @@ static void __csid_configure_stream(struct csid_device *csid, u8 enable, u8 port
 	val |= FIELD_PREP(CSID_CFG0_DTID_MASK, dt_id);
 
 	if (enable)
-		val |= CSID_CFG0_ENABLE;
+		val |= CSID_CFG0_ENABLE | CSID_CFG0_TIMESTAMP_EN;
 
 	dev_dbg(csid->camss->dev, "CSID%u: Stream %s (dt:0x%x df=0x%x port=%u vc=%u)\n",
 		csid->id, enable ? "enable" : "disable", format->data_type,
 		format->decode_format, port, vc);
+
+	/*
+	 * Latch the timestamp on the strobes left after IRQ subsampling, so
+	 * that the CURR registers always describe the frame whose SOF raised
+	 * the interrupt. MIN_HBI is in the same register, keep its reset value.
+	 */
+	writel_relaxed(FIELD_PREP(CSID_CFG1_TIMESTAMP_STB_SEL,
+				  CSID_CFG1_TIMESTAMP_STB_POST_IRQ) |
+		       FIELD_PREP(CSID_CFG1_MIN_HBI, CSID_CFG1_MIN_HBI_DEFAULT),
+		       csid->base + CSID_CFG1(iface));
 
 	writel_relaxed(val, csid->base + CSID_CFG0(iface));
 	__csid_configure_iface_irq(csid, enable, iface);
@@ -184,6 +208,20 @@ static int csid_reset(struct csid_device *csid)
 	return 0;
 }
 
+static u64 __csid_sof_timestamp(struct csid_device *csid, enum csid_iface iface)
+{
+	u32 lo, hi;
+
+	/*
+	 * The pair is latched on SOF rather than counting, so it can be read
+	 * one word at a time without tearing.
+	 */
+	lo = readl_relaxed(csid->base + CSID_TIMESTAMP_CURR0_SOF(iface));
+	hi = readl_relaxed(csid->base + CSID_TIMESTAMP_CURR1_SOF(iface));
+
+	return csid_timestamp_to_monotonic(csid_timestamp_decode(lo, hi));
+}
+
 static irqreturn_t csid_isr(int irq, void *dev)
 {
 	struct csid_device *csid = dev;
@@ -207,7 +245,8 @@ static irqreturn_t csid_isr(int irq, void *dev)
 		iface_val |= status;
 
 		if (status & CSID_IFACE_IRQ_INFO_INPUT_SOF)
-			csid_sof_event(csid, i);
+			csid_sof_event(csid, i,
+				       __csid_sof_timestamp(csid, iface));
 	}
 
 	writel_relaxed(CSID_IRQ_CMD_CLEAR, csid->base + CSID_IRQ_CMD);
