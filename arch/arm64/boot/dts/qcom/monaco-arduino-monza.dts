@@ -475,3 +475,11 @@
 
 	status = "okay";
 };
+
+/*
+ * Enable CAMSS so the camera CPAS/CAMNOC fabric is powered; the ICP block's
+ * registers are only accessible once this fabric is up.
+ */
+&camss {
+	status = "okay";
+};

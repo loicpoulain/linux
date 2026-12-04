@@ -14,3 +14,35 @@ config VIDEO_QCOM_CAMSS_OPE
 
 	  To compile this driver as a module, choose M here: the module
 	  will be called qcom-camss-ope.
+
+config VIDEO_QCOM_CAMSS_ICP
+	tristate "Qualcomm ICP (Image Control Processor) driver"
+	depends on V4L_PLATFORM_DRIVERS
+	depends on VIDEO_DEV
+	depends on (ARCH_QCOM && IOMMU_DMA) || COMPILE_TEST
+	depends on QCOM_SCM
+	depends on QCOM_MDT_LOADER
+	help
+	  Enable support for the Qualcomm Image Control Processor (ICP).
+	  The ICP is a firmware-controlled DSP that drives the IPE and BPS
+	  offline image processing engines found on Monaco and related SoCs.
+
+	  To compile this driver as a module, choose M here: the module
+	  will be called qcom-camss-icp.
+
+config VIDEO_QCOM_CAMSS_IPE
+	tristate "Qualcomm IPE (Image Processing Engine) driver"
+	depends on VIDEO_QCOM_CAMSS_ICP
+	depends on V4L_PLATFORM_DRIVERS
+	depends on VIDEO_DEV
+	depends on (ARCH_QCOM && IOMMU_DMA) || COMPILE_TEST
+	select V4L2_ISP
+	select VIDEOBUF2_DMA_CONTIG
+	help
+	  Enable support for the Qualcomm Image Processing Engine (IPE).
+	  IPE is a memory-to-memory image processor driven by the ICP
+	  firmware, performing NV12/NV21 format conversion and scaling.
+	  Found on Monaco and related SoCs.
+
+	  To compile this driver as a module, choose M here: the module
+	  will be called qcom-camss-ipe.

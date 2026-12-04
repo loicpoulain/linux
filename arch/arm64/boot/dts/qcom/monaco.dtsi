@@ -783,7 +783,7 @@
 		};
 
 		camera_mem: camera-region@95200000 {
-			reg = <0x0 0x95200000 0x0 0x500000>;
+			reg = <0x0 0x95200000 0x0 0x700000>;
 			no-map;
 		};
 
@@ -5723,6 +5723,154 @@
 					reg = <2>;
 				};
 			};
+		};
+
+		icp: icp@ac01000 {
+			compatible = "qcom,monaco-camss-icp";
+
+			/*
+			 * ICP_SYS @ 0xac00000 (4KB): Lx7 processor control
+			 *          (RESET/CONTROL/STATUS - FUNC_RESET/CPU_EN)
+			 * ICP_CSR @ 0xac01000 (1KB): GP registers, HW version
+			 * ICP_CIRQ @ 0xac01800 (1KB): interrupt controller
+			 * ICP_WD0 @ 0xac04000 (4KB): watchdog timer 0
+			 */
+			reg = <0x0 0xac00000 0x0 0x1000>,
+			      <0x0 0xac01000 0x0 0x400>,
+			      <0x0 0xac01800 0x0 0x400>,
+			      <0x0 0xac04000 0x0 0x1000>;
+			reg-names = "sys", "csr", "cirq", "wd0";
+
+			/* GIC SPI 463: ICP CIRQ → APSS (from downstream qcs8300-camera.dtsi) */
+			interrupts = <GIC_SPI 463 IRQ_TYPE_EDGE_RISING>;
+
+			/*
+			 * CAM_CC_ICP_CLK has CLK_SET_RATE_PARENT so clk_set_rate()
+			 * propagates to cam_cc_icp_clk_src automatically via CCF.
+			 * No need to list the source clock separately.
+			 */
+			clocks = <&camcc CAM_CC_CAMNOC_AXI_CLK>,
+				 <&camcc CAM_CC_CORE_AHB_CLK>,
+				 <&camcc CAM_CC_CPAS_AHB_CLK>,
+				 <&camcc CAM_CC_CPAS_FAST_AHB_CLK>,
+				 <&camcc CAM_CC_ICP_AHB_CLK>,
+				 <&camcc CAM_CC_ICP_CLK>,
+				 <&camcc CAM_CC_QDSS_DEBUG_XO_CLK>,
+				 /* CAMNOC always-on XO clocks for the ICP fabric path */
+				 <&camcc CAM_CC_CAMNOC_DCD_XO_CLK>,
+				 <&camcc CAM_CC_CAMNOC_XO_CLK>,
+				 /* IPE clocks: firmware expects IPE clocked before boot */
+				 <&camcc CAM_CC_IPE_AHB_CLK>,
+				 <&camcc CAM_CC_IPE_FAST_AHB_CLK>,
+				 <&camcc CAM_CC_IPE_CLK>,
+				 <&camcc CAM_CC_CPAS_IPE_CLK>,
+				 /*
+				  * GCC-side camera fabric clocks. The firmware
+				  * reaches DDR and the camera config NOC through
+				  * these, so they have to be running before the
+				  * Lx7 is released or it never gets as far as
+				  * publishing its version register.
+				  */
+				 <&gcc GCC_CAMERA_HF_AXI_CLK>,
+				 <&gcc GCC_CAMERA_SF_AXI_CLK>,
+				 <&gcc GCC_QMIP_CAMERA_NRT_AHB_CLK>,
+				 <&gcc GCC_QMIP_CAMERA_RT_AHB_CLK>;
+			clock-names = "camnoc_axi",
+				      "core_ahb",
+				      "cpas_ahb",
+				      "cpas_fast_ahb",
+				      "icp_ahb",
+				      "icp",
+				      "qdss_debug_xo",
+				      "camnoc_dcd_xo",
+				      "camnoc_xo",
+				      "ipe_ahb",
+				      "ipe_fast_ahb",
+				      "ipe",
+				      "cpas_ipe",
+				      "gcc_camera_hf_axi",
+				      "gcc_camera_sf_axi",
+				      "gcc_qmip_camera_nrt_ahb",
+				      "gcc_qmip_camera_rt_ahb";
+
+			/* Bring the ICP/IPE clock sources up to operational rates */
+			assigned-clocks = <&camcc CAM_CC_ICP_CLK_SRC>,
+					  <&camcc CAM_CC_IPE_CLK_SRC>,
+					  <&camcc CAM_CC_CAMNOC_AXI_CLK_SRC>;
+			assigned-clock-rates = <480000000>,	/* ICP: 480 MHz */
+					       <480000000>,	/* IPE: 480 MHz */
+					       <400000000>;	/* CAMNOC: 400 MHz */
+
+			/*
+			 * Two ICC paths:
+			 *   ahb:    APPSS → camera config NOC (register access)
+			 *   sf_icp: CAMNOC_ICP → EBI1 (ICP DMA: HFI queues, fw buffers)
+			 */
+			interconnects = <&gem_noc MASTER_APPSS_PROC QCOM_ICC_TAG_ACTIVE_ONLY
+					 &config_noc SLAVE_CAMERA_CFG QCOM_ICC_TAG_ACTIVE_ONLY>,
+					<&mmss_noc MASTER_CAMNOC_ICP QCOM_ICC_TAG_ALWAYS
+					 &mc_virt SLAVE_EBI1 QCOM_ICC_TAG_ALWAYS>;
+			interconnect-names = "config", "data";
+
+			/*
+			 * SMMU SIDs from downstream msm_cam_smmu_icp:
+			 *   0x0800/0x400, 0x0840/0x480, 0x08C0/0x480 (secure contexts)
+			 *   0x0C00/0x400, 0x0C40/0x480, 0x0CC0/0x480 (non-secure contexts)
+			 * The Lx7 core and its DMA use multiple streams; register all
+			 * three non-secure SIDs so instruction-fetch/data transactions
+			 * on any of them are translated (a stream with no context can be
+			 * silently terminated with no fault logged).
+			 */
+			iommus = <&apps_smmu 0x0C00 0x400>,
+				 <&apps_smmu 0x0C40 0x480>,
+				 <&apps_smmu 0x0CC0 0x480>;
+
+			/*
+			 * ICP DMA (HFI queues, fw buffers) is cache-coherent
+			 * through the camera NOC / LLCC path.
+			 */
+			dma-coherent;
+
+			memory-region = <&camera_mem>;
+
+			power-domains = <&camcc CAM_CC_TITAN_TOP_GDSC>;
+			power-domain-names = "top";
+
+			/* PIL firmware name (from downstream fw_name = "CAMERA_ICP") */
+			firmware-name = "qcom/qcs8300/CAMERA_ICP";
+
+			//status = "disabled";
+		};
+
+		ipe: ipe@ac2d000 {
+			compatible = "qcom,monaco-camss-ipe";
+
+			/* TITAN_A_IPE_0 @ 0xac2d000, 96 KB */
+			reg = <0x0 0xac2d000 0x0 0x18000>;
+			reg-names = "ipe";
+
+			/*
+			 * CAM_CC_IPE_CLK has CLK_SET_RATE_PARENT; source clock
+			 * and fast-AHB source are not needed separately in upstream.
+			 */
+			clocks = <&camcc CAM_CC_CPAS_IPE_CLK>,
+				 <&camcc CAM_CC_IPE_AHB_CLK>,
+				 <&camcc CAM_CC_IPE_CLK>,
+				 <&camcc CAM_CC_IPE_FAST_AHB_CLK>;
+			clock-names = "cpas_ipe",
+				      "ipe_ahb",
+				      "ipe",
+				      "ipe_fast_ahb";
+
+			/* Shared SMMU context with ICP (downstream msm_cam_smmu_icp) */
+			iommus = <&apps_smmu 0x0C40 0x480>;
+
+			power-domains = <&camcc CAM_CC_TITAN_TOP_GDSC>;
+			power-domain-names = "top";
+
+			qcom,icp = <&icp>;
+
+			status = "disabled";
 		};
 
 		camcc: clock-controller@ade0000 {

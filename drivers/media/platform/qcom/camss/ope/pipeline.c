@@ -135,6 +135,7 @@ struct camss_isp_pipeline *camss_isp_pipeline_alloc(unsigned int num_entities)
 	mutex_init(&pipeline->vdev_lock);
 	return pipeline;
 }
+EXPORT_SYMBOL_GPL(camss_isp_pipeline_alloc);
 
 void camss_isp_pipeline_free(struct camss_isp_pipeline *pipeline)
 {
@@ -142,6 +143,7 @@ void camss_isp_pipeline_free(struct camss_isp_pipeline *pipeline)
 		mutex_destroy(&pipeline->vdev_lock);
 	kfree(pipeline);
 }
+EXPORT_SYMBOL_GPL(camss_isp_pipeline_free);
 
 /* -------- Registration -------- */
 
@@ -178,6 +180,7 @@ void camss_isp_pipeline_unregister(struct camss_isp_pipeline *pipeline)
 
 	pipeline->v4l2_dev = NULL;
 }
+EXPORT_SYMBOL_GPL(camss_isp_pipeline_unregister);
 
 static int isp_register_vdev(struct camss_isp_pipeline *pipeline,
 			     struct camss_isp_pipeline_entity *slot,
@@ -397,3 +400,7 @@ err_unregister:
 	camss_isp_pipeline_unregister(pipeline);
 	return ret;
 }
+EXPORT_SYMBOL_GPL(camss_isp_pipeline_register);
+
+MODULE_DESCRIPTION("Qualcomm CAMSS ISP pipeline helper");
+MODULE_LICENSE("GPL");

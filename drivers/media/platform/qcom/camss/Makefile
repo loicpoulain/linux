@@ -33,3 +33,5 @@ qcom-camss-objs += \
 obj-$(CONFIG_VIDEO_QCOM_CAMSS) += qcom-camss.o
 
 obj-$(CONFIG_VIDEO_QCOM_CAMSS_OPE) += ope/
+obj-$(CONFIG_VIDEO_QCOM_CAMSS_ICP) += ope/
+obj-$(CONFIG_VIDEO_QCOM_CAMSS_IPE) += ope/

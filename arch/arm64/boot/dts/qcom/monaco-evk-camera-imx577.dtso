@@ -64,3 +64,11 @@
 		};
 	};
 };
+
+&icp {
+	status = "okay";
+};
+
+&ipe {
+	status = "okay";
+};
