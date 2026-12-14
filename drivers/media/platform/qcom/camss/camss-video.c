@@ -156,6 +156,11 @@ static int video_buf_init(struct vb2_buffer *vb)
 						&video->active_fmt.fmt.pix_mp;
 	unsigned int i;
 
+	dev_info(video->camss->dev, "%s: buffer %u: memory %u, %s\n",
+		 video_device_node_name(&video->vdev), vb->index,
+		 vb->memory, vb->vb2_queue->non_coherent_mem ?
+		 "non-coherent (cached)" : "coherent");
+
 	for (i = 0; i < format->num_planes; i++)
 		buffer->addr[i] = vb2_dma_contig_plane_dma_addr(vb, i);
 
@@ -716,6 +721,7 @@ int msm_video_register(struct camss_video *video, struct v4l2_device *v4l2_dev,
 	q->ops = &msm_video_vb2_q_ops;
 	q->type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
 	q->io_modes = VB2_DMABUF | VB2_MMAP | VB2_READ;
+	q->allow_cache_hints = 1;
 	q->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC;
 	q->buf_struct_size = sizeof(struct camss_buffer);
 	q->dev = video->camss->dev;
