@@ -538,8 +538,27 @@ struct camss_isp_buf {
 	struct list_head	list;
 };
 
+struct ope_ctx;
+
+/* Per video device context, holds the node vb2 queue */
+struct ope_vctx {
+	struct video_device_context	vctx;	/* must be first */
+	unsigned int			idx;
+	/* Execution context the node is bound to, set by .bound() */
+	struct ope_ctx			*ctx;
+};
+
+/* Per subdev context, the subdev state is allocated by the V4L2 core */
+struct ope_sd_ctx {
+	struct v4l2_subdev_context	sdctx;	/* must be first */
+	struct ope_dev			*ope;
+	/* Entry in ope->sd_ctx_list, protected by ope->ctx_lock */
+	struct list_head		list;
+};
+
 struct ope_queue {
-	struct vb2_queue	vq;
+	/* Node context bound to this queue slot, NULL if none */
+	struct ope_vctx		*vctx;
 	struct list_head	rdy_queue;
 	bool			streaming;
 };
@@ -557,12 +576,12 @@ enum ope_disp_pad {
 	OPE_DISP_PADS_NUM,
 };
 
-/* per-context state */
+/* Per execution context state, one per media device context */
 struct ope_ctx {
+	struct media_device_context mctx;	/* must be first */
 	struct ope_dev		*ope;
-	struct mutex		vbq_lock;
 
-	/* Ready queues for buffers, protected by queues_lock */
+	/* Queue slots and ready queues for buffers, protected by queues_lock */
 	spinlock_t		queues_lock;
 	struct ope_queue	queues[OPE_QUEUE_COUNT];
 
@@ -625,12 +644,11 @@ struct ope_dev {
 
 	struct completion	reset_complete;
 
-	/* Context list, protected by ctx_lock */
+	/* Execution and subdev context lists, protected by ctx_lock */
 	struct list_head	ctx_list;
+	struct list_head	sd_ctx_list;
 	spinlock_t		ctx_lock;
 
-	struct ope_ctx		*shared_ctx;
-	unsigned int		open_count;
 	/* Accepting new file handles and streams, written under mutex */
 	bool			ready;
 
@@ -642,6 +660,21 @@ struct ope_dev {
 	u8			glut_cur_bank;
 	u8			glut_mru_bank;
 };
+
+static inline struct ope_ctx *to_ope_ctx(struct media_device_context *mctx)
+{
+	return container_of(mctx, struct ope_ctx, mctx);
+}
+
+static inline struct ope_vctx *to_ope_vctx(struct video_device_context *vctx)
+{
+	return container_of(vctx, struct ope_vctx, vctx);
+}
+
+static inline struct ope_sd_ctx *to_ope_sd_ctx(struct v4l2_subdev_context *sdctx)
+{
+	return container_of(sdctx, struct ope_sd_ctx, sdctx);
+}
 
 /* -------- Register accessors -------- */
 
@@ -979,13 +1012,19 @@ static int ope_gen_stripes(struct ope_ctx *ctx, dma_addr_t src, dma_addr_t dst)
 	unsigned int sw_align = max(2u, 1u << fi->fmt->align);
 	unsigned int widths[OPE_MAX_STRIPE];
 	unsigned int out_y, out_c;
+	struct v4l2_subdev *proc_sd =
+		camss_isp_pipeline_get_subdev(ctx->ope->pipeline, OPE_ENTITY_PROC);
+	struct v4l2_subdev_context *proc_sdctx __free(v4l2_subdev_context_put) =
+		v4l2_subdev_context_get(&ctx->mctx, proc_sd);
 	struct v4l2_subdev_state *sd_state;
-	struct v4l2_subdev *proc_sd;
 	int ret = 0;
 	u32 height;
 
-	proc_sd = camss_isp_pipeline_get_subdev(ctx->ope->pipeline, OPE_ENTITY_PROC);
-	sd_state = v4l2_subdev_lock_and_get_active_state(proc_sd);
+	/* Userspace has not bound the proc subdev to this execution context */
+	if (!proc_sdctx)
+		return -EPIPE;
+
+	sd_state = v4l2_subdev_lock_and_get_active_state(proc_sdctx);
 	crop = v4l2_subdev_state_get_crop(sd_state, OPE_PROC_PAD_SINK_IN);
 	compose = v4l2_subdev_state_get_compose(sd_state, OPE_PROC_PAD_SOURCE);
 
@@ -2106,25 +2145,19 @@ static irqreturn_t ope_irq(int irq, void *dev_id)
 
 /* -------- vb2 queue private data -------- */
 
-struct ope_vq_priv {
-	struct ope_ctx		*ctx;
-	unsigned int		queue_idx;
-	struct video_device	*vdev;
-};
+static inline struct ope_vctx *ope_vctx_from_vq(struct vb2_queue *q)
+{
+	return vb2_get_drv_priv(q);
+}
 
 static inline struct ope_ctx *ope_ctx_from_vq(struct vb2_queue *q)
 {
-	return ((struct ope_vq_priv *)vb2_get_drv_priv(q))->ctx;
+	return ope_vctx_from_vq(q)->ctx;
 }
 
 static inline unsigned int ope_idx_from_vq(struct vb2_queue *q)
 {
-	return ((struct ope_vq_priv *)vb2_get_drv_priv(q))->queue_idx;
-}
-
-static inline struct video_device *ope_vdev_from_vq(struct vb2_queue *q)
-{
-	return ((struct ope_vq_priv *)vb2_get_drv_priv(q))->vdev;
+	return ope_vctx_from_vq(q)->idx;
 }
 
 /* -------- vb2 ops -------- */
@@ -2309,9 +2342,9 @@ static void ope_adjust_power(struct ope_dev *ope)
 
 static int ope_start_streaming(struct vb2_queue *q, unsigned int count)
 {
-	struct ope_ctx *ctx = ope_ctx_from_vq(q);
-	struct video_device *vdev = ope_vdev_from_vq(q);
-	unsigned int idx = ope_idx_from_vq(q);
+	struct ope_vctx *vctx = ope_vctx_from_vq(q);
+	struct ope_ctx *ctx = vctx->ctx;
+	unsigned int idx = vctx->idx;
 	int ret;
 
 	dev_dbg(ctx->ope->dev, "streaming start ctx=%p queue=%u\n", ctx, idx);
@@ -2321,7 +2354,7 @@ static int ope_start_streaming(struct vb2_queue *q, unsigned int count)
 		goto err_drain;
 	}
 
-	ret = video_device_pipeline_alloc_start(vdev);
+	ret = video_device_context_pipeline_alloc_start(&vctx->vctx);
 	if (ret)
 		goto err_drain;
 
@@ -2347,9 +2380,10 @@ err_drain:
 
 static void ope_stop_streaming(struct vb2_queue *q)
 {
-	struct ope_ctx *ctx = ope_ctx_from_vq(q);
-	struct video_device *vdev = ope_vdev_from_vq(q);
-	unsigned int idx = ope_idx_from_vq(q);
+	struct ope_vctx *vctx = ope_vctx_from_vq(q);
+	struct video_device *vdev = vctx->vctx.vdev;
+	struct ope_ctx *ctx = vctx->ctx;
+	unsigned int idx = vctx->idx;
 
 	dev_dbg(ctx->ope->dev, "streaming stop ctx=%p queue=%u\n", ctx, idx);
 
@@ -2376,29 +2410,14 @@ static const struct vb2_ops ope_vb2_ops = {
 	.stop_streaming  = ope_stop_streaming,
 };
 
-static const unsigned int ope_queue_to_entity[] = {
-	[OPE_QUEUE_FRAME_IN] = OPE_ENTITY_FRAME_IN,
-	[OPE_QUEUE_DISP_OUT] = OPE_ENTITY_DISP_OUT,
-	[OPE_QUEUE_PARAMS]   = OPE_ENTITY_PARAMS,
-};
-
-static int ope_init_vq(struct ope_ctx *ctx, unsigned int idx)
+static int ope_init_vq(struct ope_dev *ope, struct ope_vctx *vctx)
 {
-	struct ope_dev *ope = ctx->ope;
-	struct ope_vq_priv *qpriv;
-	struct vb2_queue *q = &ctx->queues[idx].vq;
-	int ret;
+	struct vb2_queue *q = &vctx->vctx.queue;
+	unsigned int idx = vctx->idx;
 
-	qpriv = kzalloc_obj(*qpriv);
-	if (!qpriv)
-		return -ENOMEM;
-
-	qpriv->ctx = ctx;
-	qpriv->queue_idx = idx;
-	qpriv->vdev = camss_isp_pipeline_get_vdev(ope->pipeline, ope_queue_to_entity[idx]);
-	q->drv_priv = qpriv;
+	q->drv_priv = vctx;
 	q->ops = &ope_vb2_ops;
-	q->lock = &ctx->vbq_lock;
+	q->lock = &vctx->vctx.queue_lock;
 	q->dev = ope->dev;
 	q->buf_struct_size    = sizeof(struct camss_isp_buf);
 	q->timestamp_flags    = V4L2_BUF_FLAG_TIMESTAMP_COPY;
@@ -2420,29 +2439,7 @@ static int ope_init_vq(struct ope_ctx *ctx, unsigned int idx)
 		q->allow_cache_hints = 1;
 	}
 
-	ret = vb2_queue_init(q);
-	if (ret) {
-		q->drv_priv = NULL;
-		kfree(qpriv);
-		return ret;
-	}
-
-	/* Only valid because there is a single device-wide ope_ctx for now */
-	qpriv->vdev->queue = q;
-
-	return 0;
-}
-
-static void ope_deinit_vq(struct ope_ctx *ctx, unsigned int idx)
-{
-	struct vb2_queue *q = &ctx->queues[idx].vq;
-	struct ope_vq_priv *qpriv = q->drv_priv;
-
-	qpriv->vdev->queue = NULL;
-	vb2_queue_release(q);
-	q->owner = NULL;
-	kfree(q->drv_priv);
-	q->drv_priv = NULL;
+	return vb2_queue_init(q);
 }
 
 /* -------- Format helpers -------- */
@@ -2538,9 +2535,14 @@ static const struct ope_fmt *ope_fmt_try(struct ope_dev *ope, bool is_output,
 /* True for the whole vb2 start_streaming()..stop_streaming() window */
 static bool ope_ctx_is_busy(struct ope_ctx *ctx)
 {
-	for (unsigned int i = 0; i < OPE_QUEUE_COUNT; i++)
-		if (vb2_start_streaming_called(&ctx->queues[i].vq))
+	guard(spinlock_irqsave)(&ctx->queues_lock);
+
+	for (unsigned int i = 0; i < OPE_QUEUE_COUNT; i++) {
+		struct ope_vctx *vctx = ctx->queues[i].vctx;
+
+		if (vctx && vb2_start_streaming_called(&vctx->vctx.queue))
 			return true;
+	}
 
 	return false;
 }
@@ -2552,22 +2554,15 @@ static inline unsigned int ope_queue_idx_from_file(struct file *file)
 	return (unsigned int)(uintptr_t)video_get_drvdata(video_devdata(file));
 }
 
-static struct vb2_queue *ope_vq_from_file(struct file *file, struct ope_ctx *ctx)
+/* The context bound to @file, or the node default context */
+static struct ope_vctx *ope_vctx_from_file(struct file *file)
 {
-	unsigned int idx = ope_queue_idx_from_file(file);
-
-	if (idx >= OPE_QUEUE_COUNT)
-		return NULL;
-
-	return &ctx->queues[idx].vq;
+	return to_ope_vctx(video_device_context_from_file(file, video_devdata(file)));
 }
 
 static struct ope_ctx *ope_ctx_from_file(struct file *file)
 {
-	struct ope_dev *ope = container_of(video_devdata(file)->v4l2_dev,
-					   struct ope_dev, v4l2_dev);
-
-	return ope->shared_ctx;
+	return ope_vctx_from_file(file)->ctx;
 }
 
 static int ope_querycap(struct file *file, void *priv, struct v4l2_capability *cap)
@@ -2626,12 +2621,13 @@ static int ope_try_fmt_vid_out(struct file *file, void *priv, struct v4l2_format
 
 static int ope_s_fmt_vid_out(struct file *file, void *priv, struct v4l2_format *f)
 {
-	struct ope_ctx *ctx = ope_ctx_from_file(file);
+	struct ope_vctx *vctx = ope_vctx_from_file(file);
+	struct ope_ctx *ctx = vctx->ctx;
 	const struct ope_fmt *fmt;
 
-	guard(mutex)(&ctx->vbq_lock);
+	guard(mutex)(&vctx->vctx.queue_lock);
 
-	if (ope_ctx_is_busy(ctx) || vb2_is_busy(&ctx->queues[OPE_QUEUE_FRAME_IN].vq))
+	if (ope_ctx_is_busy(ctx) || vb2_is_busy(&vctx->vctx.queue))
 		return -EBUSY;
 
 	fmt = ope_fmt_try(ctx->ope, false, &f->fmt.pix_mp);
@@ -2696,12 +2692,13 @@ static int ope_try_fmt_vid_cap(struct file *file, void *priv, struct v4l2_format
 
 static int ope_s_fmt_vid_cap(struct file *file, void *priv, struct v4l2_format *f)
 {
-	struct ope_ctx *ctx = ope_ctx_from_file(file);
+	struct ope_vctx *vctx = ope_vctx_from_file(file);
+	struct ope_ctx *ctx = vctx->ctx;
 	const struct ope_fmt *fmt;
 
-	guard(mutex)(&ctx->vbq_lock);
+	guard(mutex)(&vctx->vctx.queue_lock);
 
-	if (ope_ctx_is_busy(ctx) || vb2_is_busy(&ctx->queues[OPE_QUEUE_DISP_OUT].vq))
+	if (ope_ctx_is_busy(ctx) || vb2_is_busy(&vctx->vctx.queue))
 		return -EBUSY;
 
 	fmt = ope_fmt_try(ctx->ope, true, &f->fmt.pix_mp);
@@ -2759,19 +2756,20 @@ static int ope_g_parm(struct file *file, void *priv, struct v4l2_streamparm *sp)
 
 static int ope_s_parm(struct file *file, void *priv, struct v4l2_streamparm *sp)
 {
-	struct ope_ctx *ctx = ope_ctx_from_file(file);
+	struct ope_vctx *vctx = ope_vctx_from_file(file);
 	struct v4l2_fract *tpf = &sp->parm.output.timeperframe;
+	struct ope_ctx *ctx = vctx->ctx;
 
 	/* Frame interval is only meaningful on the input node */
-	if (ope_queue_idx_from_file(file) != OPE_QUEUE_FRAME_IN)
+	if (vctx->idx != OPE_QUEUE_FRAME_IN)
 		return -ENOTTY;
 
 	if (!V4L2_TYPE_IS_OUTPUT(sp->type))
 		return -EINVAL;
 
-	guard(mutex)(&ctx->vbq_lock);
+	guard(mutex)(&vctx->vctx.queue_lock);
 
-	if (vb2_is_busy(&ctx->queues[OPE_QUEUE_FRAME_IN].vq))
+	if (vb2_is_busy(&vctx->vctx.queue))
 		return -EBUSY;
 
 	if (!tpf->denominator)
@@ -2816,131 +2814,6 @@ static int ope_enum_framesizes(struct file *file, void *priv, struct v4l2_frmsiz
 	fsize->stepwise.step_height = fmt->c_vsub == 2 ? 2 : 1;
 
 	return 0;
-}
-
-static int ope_reqbufs(struct file *file, void *priv, struct v4l2_requestbuffers *rb)
-{
-	struct ope_ctx *ctx = ope_ctx_from_file(file);
-	struct vb2_queue *vq = ope_vq_from_file(file, ctx);
-	int ret;
-
-	if (!vq)
-		return -EINVAL;
-
-	if (vb2_queue_is_busy(vq, file))
-		return -EBUSY;
-
-	ret = vb2_reqbufs(vq, rb);
-	if (!ret)
-		vq->owner = rb->count ? file->private_data : NULL;
-
-	return ret;
-}
-
-static int ope_querybuf(struct file *file, void *priv, struct v4l2_buffer *buf)
-{
-	struct ope_ctx *ctx = ope_ctx_from_file(file);
-	struct vb2_queue *vq = ope_vq_from_file(file, ctx);
-
-	return vq ? vb2_querybuf(vq, buf) : -EINVAL;
-}
-
-static int ope_qbuf(struct file *file, void *priv, struct v4l2_buffer *buf)
-{
-	struct ope_ctx *ctx = ope_ctx_from_file(file);
-	struct video_device *vdev = video_devdata(file);
-	struct vb2_queue *vq = ope_vq_from_file(file, ctx);
-
-	if (!vq)
-		return -EINVAL;
-	if (vb2_queue_is_busy(vq, file))
-		return -EBUSY;
-
-	return vb2_qbuf(vq, vdev->v4l2_dev->mdev, buf);
-}
-
-static int ope_dqbuf(struct file *file, void *priv, struct v4l2_buffer *buf)
-{
-	struct ope_ctx *ctx = ope_ctx_from_file(file);
-	struct vb2_queue *vq = ope_vq_from_file(file, ctx);
-
-	if (!vq)
-		return -EINVAL;
-	if (vb2_queue_is_busy(vq, file))
-		return -EBUSY;
-
-	return vb2_dqbuf(vq, buf, file->f_flags & O_NONBLOCK);
-}
-
-static int ope_prepare_buf(struct file *file, void *priv, struct v4l2_buffer *buf)
-{
-	struct ope_ctx *ctx = ope_ctx_from_file(file);
-	struct video_device *vdev = video_devdata(file);
-	struct vb2_queue *vq = ope_vq_from_file(file, ctx);
-
-	if (!vq)
-		return -EINVAL;
-	if (vb2_queue_is_busy(vq, file))
-		return -EBUSY;
-
-	return vb2_prepare_buf(vq, vdev->v4l2_dev->mdev, buf);
-}
-
-static int ope_create_bufs(struct file *file, void *priv, struct v4l2_create_buffers *create)
-{
-	struct ope_ctx *ctx = ope_ctx_from_file(file);
-	struct vb2_queue *vq = ope_vq_from_file(file, ctx);
-	int ret;
-
-	if (!vq)
-		return -EINVAL;
-	if (create->count && vb2_queue_is_busy(vq, file))
-		return -EBUSY;
-	ret = vb2_create_bufs(vq, create);
-	if (!ret && create->count)
-		vq->owner = file->private_data;
-
-	return ret;
-}
-
-static int ope_expbuf(struct file *file, void *priv, struct v4l2_exportbuffer *eb)
-{
-	struct ope_ctx *ctx = ope_ctx_from_file(file);
-	struct vb2_queue *vq = ope_vq_from_file(file, ctx);
-
-	if (!vq)
-		return -EINVAL;
-	if (vb2_queue_is_busy(vq, file))
-		return -EBUSY;
-
-	return vb2_expbuf(vq, eb);
-}
-
-static int ope_streamon(struct file *file, void *priv, enum v4l2_buf_type type)
-{
-	struct ope_ctx *ctx = ope_ctx_from_file(file);
-	struct vb2_queue *vq = ope_vq_from_file(file, ctx);
-
-	if (!vq)
-		return -EINVAL;
-	if (vb2_queue_is_busy(vq, file))
-		return -EBUSY;
-
-	return vb2_streamon(vq, type);
-}
-
-static int ope_streamoff(struct file *file, void *priv, enum v4l2_buf_type type)
-{
-	struct ope_ctx *ctx = ope_ctx_from_file(file);
-	struct vb2_queue *vq = ope_vq_from_file(file, ctx);
-
-	if (!vq)
-		return -EINVAL;
-
-	if (vb2_queue_is_busy(vq, file))
-		return -EBUSY;
-
-	return vb2_streamoff(vq, type);
 }
 
 /* -------- proc subdev ops -------- */
@@ -3136,20 +3009,26 @@ static struct ope_dev *ope_from_subdev(struct v4l2_subdev *sd)
 	return v4l2_dev ? container_of(v4l2_dev, struct ope_dev, v4l2_dev) : NULL;
 }
 
+/* True if @state is the active state of a streaming execution context */
 static bool ope_state_is_busy(struct v4l2_subdev *sd, struct v4l2_subdev_state *state)
 {
 	struct ope_dev *ope = ope_from_subdev(sd);
-	struct ope_ctx *ctx;
-	bool busy = false;
+	struct ope_sd_ctx *sdctx;
 
-	if (!ope || state != sd->active_state)
+	if (!ope)
 		return false;
 
-	scoped_guard(spinlock, &ope->ctx_lock)
-		list_for_each_entry(ctx, &ope->ctx_list, list)
-			busy |= ope_ctx_is_busy(ctx);
+	guard(spinlock)(&ope->ctx_lock);
 
-	return busy;
+	list_for_each_entry(sdctx, &ope->sd_ctx_list, list) {
+		struct media_device_context *mctx = sdctx->sdctx.base.mdev_context;
+
+		if (sdctx->sdctx.state == state)
+			return mctx && ope_ctx_is_busy(to_ope_ctx(mctx));
+	}
+
+	/* A try state */
+	return false;
 }
 
 static int ope_proc_set_fmt(struct v4l2_subdev *sd,
@@ -3387,10 +3266,6 @@ static const struct v4l2_subdev_pad_ops ope_disp_pad_ops = {
 	.link_validate = v4l2_subdev_link_validate_default,
 };
 
-static const struct media_entity_operations ope_disp_entity_ops = {
-	.link_validate = v4l2_subdev_link_validate,
-};
-
 static const struct v4l2_subdev_internal_ops ope_disp_internal_ops = {
 	.init_state = ope_disp_init_state,
 };
@@ -3399,25 +3274,31 @@ static const struct v4l2_subdev_ops ope_disp_ops = {
 	.pad = &ope_disp_pad_ops,
 };
 
-/* -------- disp-output video ops -------- */
+/* -------- Link validation -------- */
 
-static int ope_disp_output_link_validate(struct media_link *link)
+static int ope_disp_output_link_validate_context(struct media_link *link,
+						 struct media_device_context *mctx)
 {
-	struct video_device *vdev = media_entity_to_video_device(link->sink->entity);
 	struct v4l2_subdev *sd = media_entity_to_v4l2_subdev(link->source->entity);
-	struct ope_dev *ope = container_of(vdev->v4l2_dev, struct ope_dev, v4l2_dev);
-	struct ope_ctx *ctx = ope->shared_ctx;
+	struct v4l2_subdev_context *sdctx __free(v4l2_subdev_context_put) =
+		v4l2_subdev_context_get(mctx, sd);
+	struct ope_ctx *ctx = to_ope_ctx(mctx);
+	struct v4l2_subdev *proc_sd =
+		camss_isp_pipeline_get_subdev(ctx->ope->pipeline, OPE_ENTITY_PROC);
+	struct v4l2_subdev_context *proc_sdctx __free(v4l2_subdev_context_put) =
+		v4l2_subdev_context_get(mctx, proc_sd);
 	struct v4l2_subdev_state *sd_state;
 	struct v4l2_subdev_format sd_fmt = {
 		.which = V4L2_SUBDEV_FORMAT_ACTIVE,
 		.pad   = link->source->index,
 	};
+	struct v4l2_rect compose;
 	int ret;
 
-	if (!ctx)
-		return 0;
+	if (!sdctx || !proc_sdctx)
+		return -EPIPE;
 
-	sd_state = v4l2_subdev_lock_and_get_active_state(sd);
+	sd_state = v4l2_subdev_lock_and_get_active_state(sdctx);
 	ret = v4l2_subdev_call(sd, pad, get_fmt, sd_state, &sd_fmt);
 	v4l2_subdev_unlock_state(sd_state);
 	if (ret)
@@ -3439,41 +3320,35 @@ static int ope_disp_output_link_validate(struct media_link *link)
 	}
 
 	/* Check compose rect (including offset) fits within output buffer */
-	{
-		struct v4l2_subdev *proc_sd =
-			camss_isp_pipeline_get_subdev(ctx->ope->pipeline,
-						      OPE_ENTITY_PROC);
-		struct v4l2_subdev_state *proc_state =
-			v4l2_subdev_lock_and_get_active_state(proc_sd);
-		const struct v4l2_rect *compose =
-			v4l2_subdev_state_get_compose(proc_state,
-						      OPE_PROC_PAD_SOURCE);
+	sd_state = v4l2_subdev_lock_and_get_active_state(proc_sdctx);
+	compose = *v4l2_subdev_state_get_compose(sd_state, OPE_PROC_PAD_SOURCE);
+	v4l2_subdev_unlock_state(sd_state);
 
-		if (compose->left + compose->width  > ctx->fmt_out.width ||
-		    compose->top  + compose->height > ctx->fmt_out.height) {
-			dev_dbg(ctx->ope->dev,
-				"link: compose %ux%u+%u+%u overflows output buffer %ux%u\n",
-				compose->width, compose->height,
-				compose->left, compose->top,
-				ctx->fmt_out.width, ctx->fmt_out.height);
-			v4l2_subdev_unlock_state(proc_state);
-			return -EPIPE;
-		}
-		v4l2_subdev_unlock_state(proc_state);
+	if (compose.left + compose.width  > ctx->fmt_out.width ||
+	    compose.top  + compose.height > ctx->fmt_out.height) {
+		dev_dbg(ctx->ope->dev,
+			"link: compose %ux%u+%u+%u overflows output buffer %ux%u\n",
+			compose.width, compose.height, compose.left, compose.top,
+			ctx->fmt_out.width, ctx->fmt_out.height);
+		return -EPIPE;
 	}
 
 	return 0;
 }
 
-static const struct media_entity_operations ope_disp_output_entity_ops = {
-	.link_validate = ope_disp_output_link_validate,
-};
+static int ope_disp_output_link_validate(struct media_link *link)
+{
+	return ope_disp_output_link_validate_context(link,
+						     link->graph_obj.mdev->default_context);
+}
 
-static int ope_input_link_validate(struct media_link *link)
+static int ope_input_link_validate(struct media_link *link,
+				   struct media_device_context *mctx)
 {
 	struct v4l2_subdev *sd = media_entity_to_v4l2_subdev(link->sink->entity);
-	struct ope_dev *ope = ope_from_subdev(sd);
-	struct ope_ctx *ctx = ope ? ope->shared_ctx : NULL;
+	struct v4l2_subdev_context *sdctx __free(v4l2_subdev_context_put) =
+		v4l2_subdev_context_get(mctx, sd);
+	struct ope_ctx *ctx = to_ope_ctx(mctx);
 	struct v4l2_subdev_state *sd_state;
 	struct v4l2_subdev_format sd_fmt = {
 		.which = V4L2_SUBDEV_FORMAT_ACTIVE,
@@ -3481,10 +3356,10 @@ static int ope_input_link_validate(struct media_link *link)
 	};
 	int ret;
 
-	if (!ctx)
-		return 0;
+	if (!sdctx)
+		return -EPIPE;
 
-	sd_state = v4l2_subdev_lock_and_get_active_state(sd);
+	sd_state = v4l2_subdev_lock_and_get_active_state(sdctx);
 	ret = v4l2_subdev_call(sd, pad, get_fmt, sd_state, &sd_fmt);
 	v4l2_subdev_unlock_state(sd_state);
 	if (ret)
@@ -3505,11 +3380,12 @@ static int ope_input_link_validate(struct media_link *link)
 	return 0;
 }
 
-static int ope_proc_link_validate(struct media_link *link)
+static int ope_proc_link_validate_context(struct media_link *link,
+					  struct media_device_context *mctx)
 {
 	switch (link->sink->index) {
 	case OPE_PROC_PAD_SINK_IN:
-		return ope_input_link_validate(link);
+		return ope_input_link_validate(link, mctx);
 	case OPE_PROC_PAD_SINK_PAR:
 		return 0;
 	default:
@@ -3517,9 +3393,10 @@ static int ope_proc_link_validate(struct media_link *link)
 	}
 }
 
-static const struct media_entity_operations ope_proc_entity_ops = {
-	.link_validate = ope_proc_link_validate,
-};
+static int ope_proc_link_validate(struct media_link *link)
+{
+	return ope_proc_link_validate_context(link, link->graph_obj.mdev->default_context);
+}
 
 static const struct v4l2_ioctl_ops ope_video_ioctl_ops = {
 	.vidioc_querycap		= ope_querycap,
@@ -3534,15 +3411,15 @@ static const struct v4l2_ioctl_ops ope_video_ioctl_ops = {
 	.vidioc_enum_framesizes		= ope_enum_framesizes,
 	.vidioc_g_parm			= ope_g_parm,
 	.vidioc_s_parm			= ope_s_parm,
-	.vidioc_reqbufs			= ope_reqbufs,
-	.vidioc_querybuf		= ope_querybuf,
-	.vidioc_qbuf			= ope_qbuf,
-	.vidioc_dqbuf			= ope_dqbuf,
-	.vidioc_prepare_buf		= ope_prepare_buf,
-	.vidioc_create_bufs		= ope_create_bufs,
-	.vidioc_expbuf			= ope_expbuf,
-	.vidioc_streamon		= ope_streamon,
-	.vidioc_streamoff		= ope_streamoff,
+	.vidioc_reqbufs			= vb2_ioctl_reqbufs,
+	.vidioc_querybuf		= vb2_ioctl_querybuf,
+	.vidioc_qbuf			= vb2_ioctl_qbuf,
+	.vidioc_dqbuf			= vb2_ioctl_dqbuf,
+	.vidioc_prepare_buf		= vb2_ioctl_prepare_buf,
+	.vidioc_create_bufs		= vb2_ioctl_create_bufs,
+	.vidioc_expbuf			= vb2_ioctl_expbuf,
+	.vidioc_streamon		= vb2_ioctl_streamon,
+	.vidioc_streamoff		= vb2_ioctl_streamoff,
 	.vidioc_subscribe_event		= v4l2_ctrl_subscribe_event,
 	.vidioc_unsubscribe_event	= v4l2_event_unsubscribe,
 };
@@ -3553,28 +3430,76 @@ static const struct v4l2_ioctl_ops ope_meta_ioctl_ops = {
 	.vidioc_g_fmt_meta_out		= ope_g_fmt_meta,
 	.vidioc_s_fmt_meta_out		= ope_g_fmt_meta,
 	.vidioc_try_fmt_meta_out	= ope_g_fmt_meta,
-	.vidioc_reqbufs			= ope_reqbufs,
-	.vidioc_querybuf		= ope_querybuf,
-	.vidioc_qbuf			= ope_qbuf,
-	.vidioc_dqbuf			= ope_dqbuf,
-	.vidioc_prepare_buf		= ope_prepare_buf,
-	.vidioc_create_bufs		= ope_create_bufs,
-	.vidioc_expbuf			= ope_expbuf,
-	.vidioc_streamon		= ope_streamon,
-	.vidioc_streamoff		= ope_streamoff,
+	.vidioc_reqbufs			= vb2_ioctl_reqbufs,
+	.vidioc_querybuf		= vb2_ioctl_querybuf,
+	.vidioc_qbuf			= vb2_ioctl_qbuf,
+	.vidioc_dqbuf			= vb2_ioctl_dqbuf,
+	.vidioc_prepare_buf		= vb2_ioctl_prepare_buf,
+	.vidioc_create_bufs		= vb2_ioctl_create_bufs,
+	.vidioc_expbuf			= vb2_ioctl_expbuf,
+	.vidioc_streamon		= vb2_ioctl_streamon,
+	.vidioc_streamoff		= vb2_ioctl_streamoff,
 };
 
-/* -------- File/Context ops -------- */
+/* -------- Execution contexts -------- */
+
+/*
+ * An execution context (struct ope_ctx) is created for each media device
+ * context, i.e. every time the media device is opened, plus the media device
+ * default context used by context-unaware userspace. Userspace groups video
+ * device and subdev contexts into an execution context by binding them to the
+ * media device context with VIDIOC_BIND_CONTEXT and VIDIOC_SUBDEV_BIND_CONTEXT.
+ *
+ * The execution context holds the tuning parameters, the stripe configuration
+ * and the node formats. The node vb2 queues are held by the video device
+ * contexts, and the proc and disp formats and selection rectangles by the
+ * subdev context states. The scheduler round-robins the jobs of all the
+ * execution contexts on the hardware.
+ */
+
+static void ope_ctx_init_fmt(struct ope_ctx *ctx, unsigned int idx)
+{
+	struct v4l2_pix_format_mplane pix = {};
+	struct ope_fmt_state *fs;
+	bool is_output;
+
+	switch (idx) {
+	case OPE_QUEUE_FRAME_IN:
+		fs = &ctx->fmt_in;
+		is_output = false;
+		pix.pixelformat = ope_input_fmts[0].fourcc;
+		break;
+	case OPE_QUEUE_DISP_OUT:
+		fs = &ctx->fmt_out;
+		is_output = true;
+		pix.pixelformat = ope_output_fmts[0].fourcc;
+		break;
+	default:
+		return;
+	}
+
+	*fs = (struct ope_fmt_state){};
+	fs->fmt		 = ope_fmt_try(ctx->ope, is_output, &pix);
+	fs->width	 = pix.width;
+	fs->height	 = pix.height;
+	fs->bytesperline = pix.plane_fmt[0].bytesperline;
+	fs->sizeimage	 = pix.plane_fmt[0].sizeimage;
+	fs->colorspace	 = pix.colorspace;
+	fs->xfer_func	 = pix.xfer_func;
+	fs->ycbcr_enc	 = pix.ycbcr_enc;
+	fs->quantization = pix.quantization;
+
+	if (!is_output) {
+		fs->timeperframe.numerator = 1;
+		fs->timeperframe.denominator = DEFAULT_FRAMERATE;
+		ctx->framerate = 0;
+	}
+}
 
 static struct ope_ctx *ope_ctx_create(struct ope_dev *ope)
 {
-	struct v4l2_pix_format_mplane pix_in = { .pixelformat = ope_input_fmts[0].fourcc };
-	struct v4l2_pix_format_mplane pix_out = { .pixelformat = ope_output_fmts[0].fourcc };
 	struct ope_ctx *ctx;
-	unsigned int i;
 	int ret;
-
-	lockdep_assert_held(&ope->mutex);
 
 	ctx = kvzalloc_obj(*ctx);
 	if (!ctx)
@@ -3582,230 +3507,274 @@ static struct ope_ctx *ope_ctx_create(struct ope_dev *ope)
 
 	ctx->ope = ope;
 
-	mutex_init(&ctx->vbq_lock);
+	ret = media_device_init_context(&ope->mdev, &ctx->mctx);
+	if (ret)
+		goto err_free;
 
 	ctx->params_buf = kvzalloc(v4l2_isp_buffer_size(CAMSS_PARAMS_OPE_MAX_PAYLOAD),
 				   GFP_KERNEL);
 	if (!ctx->params_buf) {
 		ret = -ENOMEM;
-		goto err_destroy_lock;
+		goto err_cleanup;
 	}
 
 	ctx->config = ope_default_config;
-
-	ctx->fmt_in.fmt		 = ope_fmt_try(ope, false, &pix_in);
-	ctx->fmt_in.width	 = pix_in.width;
-	ctx->fmt_in.height	 = pix_in.height;
-	ctx->fmt_in.bytesperline = pix_in.plane_fmt[0].bytesperline;
-	ctx->fmt_in.sizeimage	 = pix_in.plane_fmt[0].sizeimage;
-	ctx->fmt_in.colorspace	 = pix_in.colorspace;
-	ctx->fmt_in.xfer_func	 = pix_in.xfer_func;
-	ctx->fmt_in.ycbcr_enc	 = pix_in.ycbcr_enc;
-	ctx->fmt_in.quantization = pix_in.quantization;
-	ctx->fmt_in.timeperframe.numerator = 1;
-	ctx->fmt_in.timeperframe.denominator = DEFAULT_FRAMERATE;
-
-	ctx->fmt_out.fmt	  = ope_fmt_try(ope, true, &pix_out);
-	ctx->fmt_out.width	  = pix_out.width;
-	ctx->fmt_out.height	  = pix_out.height;
-	ctx->fmt_out.bytesperline = pix_out.plane_fmt[0].bytesperline;
-	ctx->fmt_out.sizeimage	  = pix_out.plane_fmt[0].sizeimage;
-	ctx->fmt_out.colorspace	  = pix_out.colorspace;
-	ctx->fmt_out.xfer_func	  = pix_out.xfer_func;
-	ctx->fmt_out.ycbcr_enc	  = pix_out.ycbcr_enc;
-	ctx->fmt_out.quantization = pix_out.quantization;
+	ope_ctx_init_fmt(ctx, OPE_QUEUE_FRAME_IN);
+	ope_ctx_init_fmt(ctx, OPE_QUEUE_DISP_OUT);
 
 	spin_lock_init(&ctx->queues_lock);
-
-	for (i = 0; i < OPE_QUEUE_COUNT; i++) {
+	for (unsigned int i = 0; i < OPE_QUEUE_COUNT; i++)
 		INIT_LIST_HEAD(&ctx->queues[i].rdy_queue);
-		ret = ope_init_vq(ctx, i);
-		if (ret)
-			goto err_release_vq;
-	}
 
 	INIT_LIST_HEAD(&ctx->list);
 
 	scoped_guard(spinlock, &ope->ctx_lock)
 		list_add(&ctx->list, &ope->ctx_list);
 
-	ope->shared_ctx = ctx;
-
 	return ctx;
 
-err_release_vq:
-	while (i--)
-		ope_deinit_vq(ctx, i);
-	kvfree(ctx->params_buf);
-err_destroy_lock:
-	mutex_destroy(&ctx->vbq_lock);
+err_cleanup:
+	media_device_cleanup_context(&ctx->mctx);
+err_free:
 	kvfree(ctx);
 	return ERR_PTR(ret);
 }
 
-static void ope_queues_release(struct ope_ctx *ctx, struct v4l2_fh *fh)
-{
-	/*
-	 * A streaming queue is stopped through ope_stop_streaming(), which only
-	 * aborts the running job when that queue takes part in it. Do not cancel
-	 * the shared context here, other file handles may still be using it.
-	 */
-	for (unsigned int i = 0; i < OPE_QUEUE_COUNT; i++) {
-		struct vb2_queue *vq = &ctx->queues[i].vq;
-
-		if (vq->owner != fh)
-			continue;
-
-		vb2_queue_release(vq);
-		vq->owner = NULL;
-	}
-}
-
+/* Called once every node context has been unbound from @ctx */
 static void ope_ctx_destroy(struct ope_ctx *ctx)
 {
-	/* Keep the scheduler away from the queues being torn down */
-	scoped_guard(spinlock_irqsave, &ctx->queues_lock)
-		for (unsigned int i = 0; i < OPE_QUEUE_COUNT; i++)
-			ctx->queues[i].streaming = false;
+	struct ope_dev *ope = ctx->ope;
+	bool pinned = &ctx->mctx != ope->mdev.default_context;
+
+	/* Keep the scheduler away from the context being torn down */
+	scoped_guard(spinlock, &ope->ctx_lock)
+		list_del(&ctx->list);
 
 	/* Let a job of this context complete */
-	ope_sched_pause(ctx->ope);
-
-	for (unsigned int i = 0; i < OPE_QUEUE_COUNT; i++)
-		ope_deinit_vq(ctx, i);
+	ope_sched_pause(ope);
 
 	/* Do not leave the hardware state pointing at a context about to be freed */
-	if (ctx->ope->hw_ctx == ctx)
-		ctx->ope->hw_ctx = NULL;
-	ope_glut_cache_invalidate(ctx->ope);
+	if (ope->hw_ctx == ctx)
+		ope->hw_ctx = NULL;
+	for (unsigned int i = 0; i < ARRAY_SIZE(ope->glut_bank); i++)
+		if (ope->glut_bank[i].owner == ctx)
+			ope->glut_bank[i].valid = false;
 
-	ope_sched_resume(ctx->ope);
+	ope_sched_resume(ope);
 
 	kvfree(ctx->params_buf);
-	mutex_destroy(&ctx->vbq_lock);
+	media_device_cleanup_context(&ctx->mctx);
 	kvfree(ctx);
+
+	/* May release @ope */
+	if (pinned)
+		v4l2_device_put(&ope->v4l2_dev);
 }
+
+static int ope_media_alloc_context(struct media_device *mdev,
+				   struct media_device_context **mctx)
+{
+	struct ope_dev *ope = container_of(mdev, struct ope_dev, mdev);
+	struct ope_ctx *ctx;
+
+	ctx = ope_ctx_create(ope);
+	if (IS_ERR(ctx))
+		return PTR_ERR(ctx);
+
+	/*
+	 * The default context is released along with @ope, any other one may
+	 * outlive the driver removal through an open media device file handle.
+	 */
+	if (mdev->default_context)
+		v4l2_device_get(&ope->v4l2_dev);
+
+	*mctx = &ctx->mctx;
+
+	return 0;
+}
+
+static void ope_media_destroy_context(struct media_device_context *mctx)
+{
+	ope_ctx_destroy(to_ope_ctx(mctx));
+}
+
+static const struct media_device_ops ope_media_ops = {
+	.alloc_context	 = ope_media_alloc_context,
+	.destroy_context = ope_media_destroy_context,
+};
+
+/* -------- Video device contexts -------- */
+
+static int ope_vctx_alloc(struct media_entity *entity,
+			  struct media_entity_context **ectx)
+{
+	struct video_device *vdev = media_entity_to_video_device(entity);
+	struct ope_dev *ope = container_of(vdev->v4l2_dev, struct ope_dev, v4l2_dev);
+	struct ope_vctx *vctx;
+	int ret;
+
+	vctx = kzalloc_obj(*vctx);
+	if (!vctx)
+		return -ENOMEM;
+
+	vctx->idx = (unsigned int)(uintptr_t)video_get_drvdata(vdev);
+
+	ret = video_device_init_context(vdev, &vctx->vctx);
+	if (ret)
+		goto err_free;
+
+	ret = ope_init_vq(ope, vctx);
+	if (ret)
+		goto err_free;
+
+	*ectx = &vctx->vctx.base;
+
+	return 0;
+
+err_free:
+	kfree(vctx);
+	return ret;
+}
+
+static void ope_vctx_destroy(struct media_entity_context *ectx)
+{
+	struct ope_vctx *vctx =
+		to_ope_vctx(container_of(ectx, struct video_device_context, base));
+	struct ope_ctx *ctx = vctx->ctx;
+
+	/* Stops streaming, unless the queue owner has released it already */
+	vb2_queue_release(&vctx->vctx.queue);
+
+	if (ctx) {
+		guard(spinlock_irqsave)(&ctx->queues_lock);
+		ctx->queues[vctx->idx].vctx = NULL;
+	}
+
+	/* Unbinding drops the reference on the execution context */
+	video_device_cleanup_context(&vctx->vctx);
+	kfree(vctx);
+}
+
+static int ope_vctx_bound(struct media_device_context *mctx,
+			  struct media_entity_context *ectx)
+{
+	struct ope_vctx *vctx =
+		to_ope_vctx(container_of(ectx, struct video_device_context, base));
+	struct ope_ctx *ctx = to_ope_ctx(mctx);
+
+	vctx->ctx = ctx;
+
+	scoped_guard(spinlock_irqsave, &ctx->queues_lock) {
+		if (ctx->queues[vctx->idx].vctx) {
+			vctx->ctx = NULL;
+			return -EBUSY;
+		}
+		ctx->queues[vctx->idx].vctx = vctx;
+	}
+
+	/* A newly bound node starts from the default format */
+	ope_ctx_init_fmt(ctx, vctx->idx);
+
+	return 0;
+}
+
+static const struct media_entity_operations ope_vdev_entity_ops = {
+	.alloc_context	 = ope_vctx_alloc,
+	.destroy_context = ope_vctx_destroy,
+	.bound		 = ope_vctx_bound,
+};
+
+static const struct media_entity_operations ope_disp_output_entity_ops = {
+	.link_validate		= ope_disp_output_link_validate,
+	.link_validate_context	= ope_disp_output_link_validate_context,
+	.alloc_context		= ope_vctx_alloc,
+	.destroy_context	= ope_vctx_destroy,
+	.bound			= ope_vctx_bound,
+};
+
+/* -------- Subdev contexts -------- */
+
+static int ope_sd_alloc_context(struct media_entity *entity,
+				struct media_entity_context **ectx)
+{
+	struct v4l2_subdev *sd = media_entity_to_v4l2_subdev(entity);
+	struct ope_dev *ope = ope_from_subdev(sd);
+	struct ope_sd_ctx *sdctx;
+	int ret;
+
+	if (!ope)
+		return -ENODEV;
+
+	sdctx = kzalloc_obj(*sdctx);
+	if (!sdctx)
+		return -ENOMEM;
+
+	sdctx->ope = ope;
+
+	ret = v4l2_subdev_init_context(sd, &sdctx->sdctx);
+	if (ret) {
+		kfree(sdctx);
+		return ret;
+	}
+
+	scoped_guard(spinlock, &ope->ctx_lock)
+		list_add_tail(&sdctx->list, &ope->sd_ctx_list);
+
+	*ectx = &sdctx->sdctx.base;
+
+	return 0;
+}
+
+static void ope_sd_destroy_context(struct media_entity_context *ectx)
+{
+	struct ope_sd_ctx *sdctx =
+		to_ope_sd_ctx(container_of(ectx, struct v4l2_subdev_context, base));
+
+	scoped_guard(spinlock, &sdctx->ope->ctx_lock)
+		list_del(&sdctx->list);
+
+	/* Allocated by the V4L2 core once the context has been created */
+	if (sdctx->sdctx.state)
+		__v4l2_subdev_state_free(sdctx->sdctx.state);
+
+	v4l2_subdev_cleanup_context(&sdctx->sdctx);
+	kfree(sdctx);
+}
+
+static const struct media_entity_operations ope_proc_entity_ops = {
+	.link_validate		= ope_proc_link_validate,
+	.link_validate_context	= ope_proc_link_validate_context,
+	.alloc_context		= ope_sd_alloc_context,
+	.destroy_context	= ope_sd_destroy_context,
+};
+
+static const struct media_entity_operations ope_disp_entity_ops = {
+	.link_validate		= v4l2_subdev_link_validate,
+	.link_validate_context	= v4l2_subdev_link_validate_context,
+	.alloc_context		= ope_sd_alloc_context,
+	.destroy_context	= ope_sd_destroy_context,
+};
+
+/* -------- File ops -------- */
 
 static int ope_open(struct file *file)
 {
 	struct video_device *vdev = video_devdata(file);
 	struct ope_dev *ope = container_of(vdev->v4l2_dev, struct ope_dev, v4l2_dev);
-	struct v4l2_fh *fh;
-	int ret = 0;
 
-	fh = kzalloc_obj(*fh);
-	if (!fh)
-		return -ENOMEM;
+	if (!ope_hw_ready(ope))
+		return -ENODEV;
 
-	if (mutex_lock_interruptible(&ope->mutex)) {
-		kfree(fh);
-		return -ERESTARTSYS;
-	}
-
-	v4l2_fh_init(fh, vdev);
-	v4l2_fh_add(fh, file);
-
-	if (!ope_hw_ready(ope)) {
-		ret = -ENODEV;
-		goto err_fh_del;
-	}
-
-	/*
-	 * For now, only a single shared context is supported,
-	 * until media multi-context support is available.
-	 */
-	if (!ope->shared_ctx) {
-		struct ope_ctx *ctx = ope_ctx_create(ope);
-
-		if (IS_ERR(ctx)) {
-			ret = PTR_ERR(ctx);
-			goto err_fh_del;
-		}
-	}
-
-	ope->open_count++;
-	mutex_unlock(&ope->mutex);
-
-	return 0;
-
-err_fh_del:
-	v4l2_fh_del(fh, file);
-	v4l2_fh_exit(fh);
-	mutex_unlock(&ope->mutex);
-	kfree(fh);
-	return ret;
-}
-
-/* Drop a reference on the shared context, taken by open or ope_unregister() */
-static void ope_ctx_put(struct ope_ctx *ctx)
-{
-	struct ope_dev *ope = ctx->ope;
-
-	guard(mutex)(&ope->mutex);
-
-	if (--ope->open_count != 0)
-		return;
-
-	ope->shared_ctx = NULL;
-	scoped_guard(spinlock, &ope->ctx_lock)
-		list_del(&ctx->list);
-	ope_ctx_destroy(ctx);
-}
-
-static int ope_release(struct file *file)
-{
-	struct v4l2_fh *fh = file_to_v4l2_fh(file);
-	struct ope_ctx *ctx = ope_ctx_from_file(file);
-
-	scoped_guard(mutex, &ctx->vbq_lock)
-		ope_queues_release(ctx, fh);
-
-	v4l2_fh_del(fh, file);
-	v4l2_fh_exit(fh);
-	kfree(fh);
-
-	ope_ctx_put(ctx);
-
-	return 0;
-}
-
-static __poll_t ope_poll(struct file *file, poll_table *wait)
-{
-	struct ope_ctx *ctx = ope_ctx_from_file(file);
-	struct vb2_queue *vq = ope_vq_from_file(file, ctx);
-	__poll_t rc;
-
-	if (!vq)
-		return EPOLLERR;
-
-	if (mutex_lock_interruptible(&ctx->vbq_lock))
-		return EPOLLERR;
-
-	rc = vb2_poll(vq, file, wait);
-
-	mutex_unlock(&ctx->vbq_lock);
-
-	return rc;
-}
-
-static int ope_mmap(struct file *file, struct vm_area_struct *vma)
-{
-	unsigned int idx = ope_queue_idx_from_file(file);
-	struct ope_ctx *ctx = ope_ctx_from_file(file);
-
-	if (idx >= OPE_QUEUE_COUNT)
-		return -EINVAL;
-
-	return vb2_mmap(&ctx->queues[idx].vq, vma);
+	return v4l2_fh_open(file);
 }
 
 static const struct v4l2_file_operations ope_fops = {
 	.owner		= THIS_MODULE,
 	.open		= ope_open,
-	.release	= ope_release,
-	.poll		= ope_poll,
+	.release	= vb2_fop_release,
+	.poll		= vb2_fop_poll,
 	.unlocked_ioctl	= video_ioctl2,
-	.mmap		= ope_mmap,
+	.mmap		= vb2_fop_mmap,
 };
 
 /* Pipeline descriptor  */
@@ -3818,6 +3787,7 @@ static const struct camss_isp_entity_desc ope_entity_descs[] = {
 		.vdev.drvdata = (void *)(uintptr_t)OPE_QUEUE_FRAME_IN,
 		.vdev.fops = &ope_fops,
 		.vdev.ioctl_ops = &ope_video_ioctl_ops,
+		.vdev.entity_ops = &ope_vdev_entity_ops,
 		.pads = (const struct camss_isp_pad_desc[]) {
 			{ MEDIA_PAD_FL_SOURCE, OPE_ENTITY_PROC, OPE_PROC_PAD_SINK_IN, 0 },
 			{ }
@@ -3845,6 +3815,7 @@ static const struct camss_isp_entity_desc ope_entity_descs[] = {
 		.vdev.drvdata = (void *)(uintptr_t)OPE_QUEUE_PARAMS,
 		.vdev.fops = &ope_fops,
 		.vdev.ioctl_ops = &ope_meta_ioctl_ops,
+		.vdev.entity_ops = &ope_vdev_entity_ops,
 		.pads = (const struct camss_isp_pad_desc[]) {
 			{ MEDIA_PAD_FL_SOURCE, OPE_ENTITY_PROC, OPE_PROC_PAD_SINK_PAR, 0 },
 			{ }
@@ -3910,11 +3881,17 @@ static int ope_v4l2_register(struct ope_dev *ope)
 	ope->mdev.dev = ope->dev;
 	strscpy(ope->mdev.model, OPE_NAME, sizeof(ope->mdev.model));
 	ope->mdev.hw_revision = ope->hw_version;
+	ope->mdev.ops = &ope_media_ops;
+	ope->mdev.flags = MEDIA_DEVICE_FL_CONTEXT;
 	media_device_init(&ope->mdev);
 	ope->v4l2_dev.mdev = &ope->mdev;
 	ope->v4l2_dev.release = ope_v4l2_dev_release;
 
-	ret = v4l2_device_register(ope->dev, &ope->v4l2_dev);
+	/* Context-unaware userspace runs in the media device default context */
+	if (!ope->mdev.default_context)
+		ret = -ENOMEM;
+	else
+		ret = v4l2_device_register(ope->dev, &ope->v4l2_dev);
 	if (ret) {
 		/* No v4l2_device reference exists yet, so release @ope directly */
 		ope_pm_disable(ope->dev);
@@ -3952,35 +3929,56 @@ err_v4l2:
 	return ret;
 }
 
-static void ope_stop_all_streams(struct ope_dev *ope)
+/*
+ * Return a node context with a streaming queue, with a reference held. The
+ * contexts being destroyed are skipped, their queue is stopped meanwhile.
+ */
+static struct ope_vctx *ope_get_streaming_vctx(struct ope_dev *ope)
 {
 	struct ope_ctx *ctx;
 
-	/* Pin the shared context, a file handle may be closed meanwhile */
-	scoped_guard(mutex, &ope->mutex) {
-		ctx = ope->shared_ctx;
-		if (ctx)
-			ope->open_count++;
+	guard(spinlock)(&ope->ctx_lock);
+
+	list_for_each_entry(ctx, &ope->ctx_list, list) {
+		guard(spinlock_irqsave)(&ctx->queues_lock);
+
+		for (unsigned int i = 0; i < OPE_QUEUE_COUNT; i++) {
+			struct ope_vctx *vctx = ctx->queues[i].vctx;
+
+			if (vctx && vb2_is_streaming(&vctx->vctx.queue) &&
+			    kref_get_unless_zero(&vctx->vctx.base.refcount))
+				return vctx;
+		}
 	}
 
-	if (!ctx)
-		return;
+	return NULL;
+}
+
+static void ope_stop_all_streams(struct ope_dev *ope)
+{
+	struct ope_vctx *vctx;
 
 	/*
 	 * Each queue stops its own media pipeline and job, as a regular
 	 * STREAMOFF would do. ope->ready being clear, the queues cannot be
-	 * restarted once vbq_lock is released.
+	 * restarted once the queue lock is released.
 	 */
-	scoped_guard(mutex, &ctx->vbq_lock) {
-		for (unsigned int i = 0; i < OPE_QUEUE_COUNT; i++) {
-			struct vb2_queue *vq = &ctx->queues[i].vq;
+	while ((vctx = ope_get_streaming_vctx(ope))) {
+		struct vb2_queue *vq = &vctx->vctx.queue;
+		unsigned int idx = vctx->idx;
+		int ret = 0;
 
-			if (vb2_is_streaming(vq) && vb2_streamoff(vq, vq->type))
-				dev_warn(ope->dev, "failed to stop queue %u\n", i);
+		scoped_guard(mutex, &vctx->vctx.queue_lock)
+			if (vb2_is_streaming(vq))
+				ret = vb2_streamoff(vq, vq->type);
+
+		video_device_context_put(&vctx->vctx);
+
+		if (ret) {
+			dev_warn(ope->dev, "failed to stop queue %u\n", idx);
+			break;
 		}
 	}
-
-	ope_ctx_put(ctx);
 }
 
 static void ope_unregister(struct ope_dev *ope)
@@ -4016,8 +4014,14 @@ static void ope_unregister(struct ope_dev *ope)
 	 */
 	scoped_guard(spinlock, &ope->ctx_lock) {
 		list_for_each_entry(ctx, &ope->ctx_list, list) {
-			for (unsigned int i = 0; i < OPE_QUEUE_COUNT; i++)
-				vb2_queue_error(&ctx->queues[i].vq);
+			guard(spinlock_irqsave)(&ctx->queues_lock);
+
+			for (unsigned int i = 0; i < OPE_QUEUE_COUNT; i++) {
+				struct ope_vctx *vctx = ctx->queues[i].vctx;
+
+				if (vctx)
+					vb2_queue_error(&vctx->vctx.queue);
+			}
 		}
 	}
 
@@ -4204,6 +4208,7 @@ static int ope_probe(struct platform_device *pdev)
 	init_completion(&ope->job_done);
 	mutex_init(&ope->mutex);
 	INIT_LIST_HEAD(&ope->ctx_list);
+	INIT_LIST_HEAD(&ope->sd_ctx_list);
 	spin_lock_init(&ope->ctx_lock);
 	spin_lock_init(&ope->sched_lock);
 	INIT_WORK(&ope->run_work, ope_run_work);
