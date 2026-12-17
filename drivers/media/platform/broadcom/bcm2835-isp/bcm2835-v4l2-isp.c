@@ -23,20 +23,13 @@
 #include "bcm2835-isp-fmts.h"
 #include "bcm2835-isp-common.h"
 
-/*
- * There is no standard API today for multiplexing ISP instances, so we hardcode
- * the number of instances to 1 here. The firmware backend can work with more.
- */
-#define BCM2835_ISP_NUM_INSTANCES 1
-
 MODULE_IMPORT_NS("DMA_BUF");
 
 static unsigned int debug;
 module_param(debug, uint, 0644);
 MODULE_PARM_DESC(debug, "activates debug info");
 
-static unsigned int video_nr[BCM2835_ISP_NUM_INSTANCES] = { 13 };
-module_param_array(video_nr, uint, NULL, 0644);
+static unsigned int video_nr = 13;
 MODULE_PARM_DESC(video_nr, "base video device numbers");
 
 #define BCM2835_ISP_NAME "bcm2835-isp"
@@ -1085,7 +1078,6 @@ static int bcm2835_isp_get_supported_fmts(struct bcm2835_isp_node *node)
  * or output nodes.
  */
 static int bcm2835_isp_register_node(struct bcm2835_isp_dev *dev,
-				     unsigned int instance,
 				     struct bcm2835_isp_node *node, int index)
 {
 	struct video_device *vfd;
@@ -1195,7 +1187,7 @@ static int bcm2835_isp_register_node(struct bcm2835_isp_dev *dev,
 	if (ret)
 		goto queue_cleanup;
 
-	ret = video_register_device(vfd, VFL_TYPE_VIDEO, video_nr[instance]);
+	ret = video_register_device(vfd, VFL_TYPE_VIDEO, video_nr);
 	if (ret) {
 		v4l2_err(&dev->v4l2_dev,
 			 "Failed to register video %s[%d] device node\n",
@@ -1329,36 +1321,11 @@ done:
 	return ret;
 }
 
-static void bcm2835_isp_remove_instance(struct bcm2835_isp_dev *dev)
+static int bcm2835_isp_init(struct vchiq_device *device,
+			    struct bcm2835_isp_dev *dev)
 {
-	if (!IS_ERR_OR_NULL(dev->params))
-		bcm2835_isp_params_unregister(dev->params);
-
-	for (unsigned int i = 0; i < BCM2835_ISP_NUM_NODES; i++)
-		bcm2835_unregister_node(&dev->node[i]);
-
-	v4l2_device_unregister(&dev->v4l2_dev);
-	media_controller_unregister(dev);
-
-	if (dev->component)
-		vchiq_mmal_component_finalise(dev->mmal_instance,
-					      dev->component);
-
-	vchiq_mmal_finalise(dev->mmal_instance);
-}
-
-static int bcm2835_isp_probe_instance(struct vchiq_device *device,
-				      struct bcm2835_isp_dev **dev_int,
-				      unsigned int instance)
-{
-	struct bcm2835_isp_dev *dev;
 	int ret;
 
-	dev = devm_kzalloc(&device->dev, sizeof(*dev), GFP_KERNEL);
-	if (!dev)
-		return -ENOMEM;
-
-	*dev_int = dev;
 	dev->dev = &device->dev;
 	dev->mdev.dev = &device->dev;
 
@@ -1374,17 +1341,15 @@ static int bcm2835_isp_probe_instance(struct vchiq_device *device,
 		return ret;
 
 	ret = vchiq_mmal_init(&device->dev, &dev->mmal_instance);
-	if (ret) {
-		v4l2_device_unregister(&dev->v4l2_dev);
-		return ret;
-	}
+	if (ret)
+		goto error_unregister_v4l2;
 
 	ret = vchiq_mmal_component_init(dev->mmal_instance, "ril.isp",
 					&dev->component);
 	if (ret) {
 		v4l2_err(&dev->v4l2_dev,
 			 "%s: failed to create ril.isp component\n", __func__);
-		return ret;
+		goto error_unregister_v4l2;
 	}
 
 	if (dev->component->inputs < BCM2835_ISP_NUM_OUTPUTS ||
@@ -1396,7 +1361,8 @@ static int bcm2835_isp_probe_instance(struct vchiq_device *device,
 			  BCM2835_ISP_NUM_OUTPUTS,
 			  dev->component->outputs,
 			  BCM2835_ISP_NUM_CAPTURES + BCM2835_ISP_NUM_METADATA);
-		return -EINVAL;
+		ret = -EINVAL;
+		goto error_unregister_v4l2;
 	}
 
 	atomic_set(&dev->num_streaming, 0);
@@ -1404,40 +1370,64 @@ static int bcm2835_isp_probe_instance(struct vchiq_device *device,
 	for (unsigned int i = 0; i < BCM2835_ISP_NUM_NODES; i++) {
 		struct bcm2835_isp_node *node = &dev->node[i];
 
-		ret = bcm2835_isp_register_node(dev, instance, node, i);
+		ret = bcm2835_isp_register_node(dev, node, i);
 		if (ret)
-			return ret;
+			goto error_unregister_nodes;
 	}
 
 	/* Register extensible params node */
 	dev->params = bcm2835_isp_params_register(&dev->v4l2_dev, dev->dev,
 						  dev->mmal_instance,
 						  &dev->component->input[0],
-						  video_nr[instance] + BCM2835_ISP_NUM_NODES);
-	if (IS_ERR(dev->params))
-		return PTR_ERR(dev->params);
+						  video_nr + BCM2835_ISP_NUM_NODES);
+	if (IS_ERR(dev->params)) {
+		ret = PTR_ERR(dev->params);
+		goto error_unregister_nodes;
+	}
 
 	ret = media_controller_register(dev);
 	if (ret)
-		return ret;
+		goto error_unregister_params;
 
 	return 0;
+
+error_unregister_params:
+	bcm2835_isp_params_unregister(dev->params);
+error_unregister_nodes:
+	for (unsigned int i = 0; i < BCM2835_ISP_NUM_NODES; i++)
+		bcm2835_unregister_node(&dev->node[i]);
+error_unregister_v4l2:
+	v4l2_device_unregister(&dev->v4l2_dev);
+	return ret;
 }
 
 static void bcm2835_isp_remove(struct vchiq_device *device)
 {
-	struct bcm2835_isp_dev **bcm2835_isp_instances;
+	struct bcm2835_isp_dev *bcm2835_isp;
 
-	bcm2835_isp_instances = vchiq_get_drvdata(device);
-	for (unsigned int i = 0; i < BCM2835_ISP_NUM_INSTANCES; i++) {
-		if (bcm2835_isp_instances[i])
-			bcm2835_isp_remove_instance(bcm2835_isp_instances[i]);
-	}
+	bcm2835_isp = vchiq_get_drvdata(device);
+	if (!bcm2835_isp)
+		return;
+
+	if (!IS_ERR_OR_NULL(bcm2835_isp->params))
+		bcm2835_isp_params_unregister(bcm2835_isp->params);
+
+	for (unsigned int i = 0; i < BCM2835_ISP_NUM_NODES; i++)
+		bcm2835_unregister_node(&bcm2835_isp->node[i]);
+
+	v4l2_device_unregister(&bcm2835_isp->v4l2_dev);
+	media_controller_unregister(bcm2835_isp);
+
+	if (bcm2835_isp->component)
+		vchiq_mmal_component_finalise(bcm2835_isp->mmal_instance,
+					      bcm2835_isp->component);
+
+	vchiq_mmal_finalise(bcm2835_isp->mmal_instance);
 }
 
 static int bcm2835_isp_probe(struct vchiq_device *device)
 {
-	struct bcm2835_isp_dev **bcm2835_isp_instances;
+	struct bcm2835_isp_dev *bcm2835_isp;
 	int ret;
 
 	ret = dma_set_mask_and_coherent(&device->dev, DMA_BIT_MASK(32));
@@ -1447,29 +1437,18 @@ static int bcm2835_isp_probe(struct vchiq_device *device)
 		return ret;
 	}
 
-	bcm2835_isp_instances = devm_kzalloc(&device->dev,
-					     sizeof(*bcm2835_isp_instances) *
-						      BCM2835_ISP_NUM_INSTANCES,
-					     GFP_KERNEL);
-	if (!bcm2835_isp_instances)
+	bcm2835_isp = devm_kzalloc_obj(&device->dev, *bcm2835_isp);
+	if (!bcm2835_isp)
 		return -ENOMEM;
 
-	vchiq_set_drvdata(device, bcm2835_isp_instances);
+	vchiq_set_drvdata(device, bcm2835_isp);
 
-	for (unsigned int i = 0; i < BCM2835_ISP_NUM_INSTANCES; i++) {
-		ret = bcm2835_isp_probe_instance(device,
-						 &bcm2835_isp_instances[i], i);
-		if (ret)
-			goto error;
-	}
+	ret = bcm2835_isp_init(device, bcm2835_isp);
+	if (ret)
+		return ret;
 
 	dev_info(&device->dev, "Loaded V4L2 %s\n", BCM2835_ISP_NAME);
 	return 0;
-
-error:
-	bcm2835_isp_remove(device);
-
-	return ret;
 }
 
 static struct vchiq_device_id device_id_table[] = {
