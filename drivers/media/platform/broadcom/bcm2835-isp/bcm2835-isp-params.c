@@ -29,6 +29,31 @@ MODULE_IMPORT_NS("DMA_BUF");
 #define BCM2835_ISP_PARAMS_BUF_SIZE \
 	v4l2_isp_buffer_size(BCM2835_ISP_PARAMS_MAX_SIZE)
 
+struct bcm2835_isp_params_context {
+	struct video_device_context vdev_context;
+
+	struct vchiq_mmal_instance *mmal_instance;
+	struct vchiq_mmal_component *component;
+	struct vchiq_mmal_port *port;
+
+	struct bcm2835_isp_params *params;
+
+	/* Lens shading state */
+	struct dma_buf *last_ls_dmabuf;
+};
+
+static const struct bcm2835_isp_media_context *
+bcm2835_isp_media_context_from_dev(struct bcm2835_isp_params_context *context)
+{
+	return bcm2835_isp_media_context(context->vdev_context.base.mdev_context);
+}
+
+static struct bcm2835_isp_params *
+bcm2835_isp_params_from_vdev(struct video_device *vdev)
+{
+	return container_of_const(vdev, struct bcm2835_isp_params, vdev);
+}
+
 /*
  * Catch unintended changes to params buffer layout, which is uAPI.
  * Update this when adding new blocks.
@@ -69,7 +94,7 @@ union bcm2835_isp_params_block {
 };
 
 typedef void (*bcm2835_isp_params_handler)(struct mmal_parameter_isp_parameters *mmal_param,
-					   struct bcm2835_isp_params *params,
+					   struct bcm2835_isp_params_context *context,
 					   union bcm2835_isp_params_block block);
 
 struct bcm2835_isp_params_buffer {
@@ -81,14 +106,18 @@ struct bcm2835_isp_params_buffer {
 #define to_bcm2835_isp_params_buf(vbuf) \
 	container_of(vbuf, struct bcm2835_isp_params_buffer, vb)
 
-static int isp_set_param(struct bcm2835_isp_params *params, u32 parameter,
-			 void *value, u32 value_size)
+static int isp_set_param(struct bcm2835_isp_params_context *context,
+			 u32 parameter, void *value, u32 value_size)
 {
-	return vchiq_mmal_port_parameter_set(params->mmal_instance, params->port,
+	const struct bcm2835_isp_media_context *mdev_context =
+		bcm2835_isp_media_context_from_dev(context);
+
+	return vchiq_mmal_port_parameter_set(mdev_context->mmal_instance,
+					     context->port,
 					     parameter, value, value_size);
 }
 
-static int map_ls_table(struct bcm2835_isp_params *params,
+static int map_ls_table(struct bcm2835_isp_params_context *context,
 			struct dma_buf *dmabuf, u32 *mem_handle_table)
 {
 	void *vcsm_handle;
@@ -105,7 +134,7 @@ static int map_ls_table(struct bcm2835_isp_params *params,
 
 	vc_sm_cma_free(vcsm_handle);
 
-	params->last_ls_dmabuf = dmabuf;
+	context->last_ls_dmabuf = dmabuf;
 
 	return 0;
 }
@@ -114,7 +143,7 @@ static int map_ls_table(struct bcm2835_isp_params *params,
 
 #define BCM2835_ISP_PARAMS_HANDLER(_name, _param_field, _mmal_substruct)	\
 static void bcm2835_isp_params_##_name(struct mmal_parameter_isp_parameters *mmal_param, \
-				       struct bcm2835_isp_params *params,	\
+				       struct bcm2835_isp_params_context *context,	\
 				       union bcm2835_isp_params_block block)	\
 {										\
 	memcpy(&mmal_param->_mmal_substruct.payload,				\
@@ -135,7 +164,7 @@ BCM2835_ISP_PARAMS_HANDLER(awb_gains, awb_gains, awb_gains)
 BCM2835_ISP_PARAMS_HANDLER(digital_gain, digital_gain, digital_gain)
 
 static void bcm2835_isp_params_lens_shading(struct mmal_parameter_isp_parameters *mmal_param,
-					    struct bcm2835_isp_params *params,
+					    struct bcm2835_isp_params_context  *context,
 					    union bcm2835_isp_params_block block)
 {
 	struct dma_buf *dmabuf = dma_buf_get(block.ls->ls.dmabuf);
@@ -155,8 +184,8 @@ static void bcm2835_isp_params_lens_shading(struct mmal_parameter_isp_parameters
 	 * Map the DMABUF from userspace to a VCSM CMA handle that the firmware
 	 * can import, reusing the old handle if DMABUF was unchanged.
 	 */
-	if (dmabuf != params->last_ls_dmabuf)
-		ret = map_ls_table(params, dmabuf,
+	if (dmabuf != context->last_ls_dmabuf)
+		ret = map_ls_table(context, dmabuf,
 				   &mmal_param->lens_shading.mem_handle_table);
 	else
 		mmal_param->lens_shading.mem_handle_table = prev_handle;
@@ -221,9 +250,10 @@ bcm2835_isp_params_block_types_info[] = {
 static_assert(ARRAY_SIZE(bcm2835_isp_params_handlers) ==
 	      ARRAY_SIZE(bcm2835_isp_params_block_types_info));
 
-static void bcm2835_isp_params_apply(struct bcm2835_isp_params *params,
+static void bcm2835_isp_params_apply(struct bcm2835_isp_params_context *context,
 				     struct bcm2835_isp_params_buffer *buf)
 {
+	struct bcm2835_isp_params *params = context->params;
 	const struct v4l2_isp_buffer *config = buf->config;
 	size_t block_offset = 0;
 	size_t max_offset = config->data_size;
@@ -236,12 +266,12 @@ static void bcm2835_isp_params_apply(struct bcm2835_isp_params *params,
 
 		block.data = &config->data[block_offset];
 		handler = bcm2835_isp_params_handlers[block.header->type];
-		handler(&mmal_param, params, block);
+		handler(&mmal_param, context, block);
 
 		block_offset += block.header->size;
 	}
 
-	ret = isp_set_param(params, MMAL_PARAMETER_ISP_SETTINGS, &mmal_param,
+	ret = isp_set_param(context, MMAL_PARAMETER_ISP_SETTINGS, &mmal_param,
 			    sizeof(mmal_param));
 
 	if (ret) {
@@ -300,7 +330,8 @@ static void bcm2835_isp_params_buf_cleanup(struct vb2_buffer *vb)
 
 static int bcm2835_isp_params_buf_prepare(struct vb2_buffer *vb)
 {
-	struct bcm2835_isp_params *params = vb2_get_drv_priv(vb->vb2_queue);
+	struct bcm2835_isp_params_context *context = vb2_get_drv_priv(vb->vb2_queue);
+	struct bcm2835_isp_params *params = context->params;
 	struct bcm2835_isp_params_buffer *buf =
 		to_bcm2835_isp_params_buf(to_vb2_v4l2_buffer(vb));
 	const struct v4l2_isp_buffer *config;
@@ -325,7 +356,7 @@ static int bcm2835_isp_params_buf_prepare(struct vb2_buffer *vb)
 
 static void bcm2835_isp_params_buf_queue(struct vb2_buffer *vb)
 {
-	struct bcm2835_isp_params *params = vb2_get_drv_priv(vb->vb2_queue);
+	struct bcm2835_isp_params_context *context = vb2_get_drv_priv(vb->vb2_queue);
 	struct bcm2835_isp_params_buffer *buf =
 		to_bcm2835_isp_params_buf(to_vb2_v4l2_buffer(vb));
 
@@ -333,7 +364,7 @@ static void bcm2835_isp_params_buf_queue(struct vb2_buffer *vb)
 	 * Apply params immediately - the firmware will apply them on the
 	 * next frame boundary.
 	 */
-	bcm2835_isp_params_apply(params, buf);
+	bcm2835_isp_params_apply(context, buf);
 }
 
 static const struct vb2_ops bcm2835_isp_params_vb2_ops = {
@@ -394,15 +425,102 @@ static const struct v4l2_file_operations bcm2835_isp_params_fops = {
 	.mmap = vb2_fop_mmap,
 };
 
+static int bcm2835_isp_params_alloc_context(struct media_entity *entity,
+					    struct media_entity_context **ctx)
+{
+	struct video_device *vdev = media_entity_to_video_device(entity);
+	struct bcm2835_isp_params *params = bcm2835_isp_params_from_vdev(vdev);
+	struct bcm2835_isp_params_context *context;
+	struct vb2_queue *q;
+	int ret;
+
+	*ctx = (struct media_entity_context *)kzalloc_obj(*context);
+	if (!*ctx)
+		return -ENOMEM;
+
+	context = (struct bcm2835_isp_params_context *)*ctx;
+	context->params = params;
+
+	video_device_init_context(vdev, &context->vdev_context);
+
+	q = &context->vdev_context.queue;
+	q->type = V4L2_BUF_TYPE_META_OUTPUT;
+	q->io_modes = VB2_MMAP | VB2_DMABUF;
+	q->drv_priv = context;
+	q->ops = &bcm2835_isp_params_vb2_ops;
+	q->mem_ops = &vb2_dma_contig_memops;
+	q->buf_struct_size = sizeof(struct bcm2835_isp_params_buffer);
+	q->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_COPY;
+	q->dev = params->dev;
+	q->lock = &context->vdev_context.queue_lock;
+
+	ret = vb2_queue_init(q);
+	if (ret < 0) {
+		dev_err(params->dev, "vb2_queue_init failed\n");
+		goto err_cleanup;
+	}
+
+	return 0;
+
+err_cleanup:
+	kfree(*ctx);
+	return ret;
+}
+
+static void bcm2835_isp_params_destroy_context(struct media_entity_context *ctx)
+{
+	struct video_device_context *vdev_context =
+		container_of_const(ctx, struct video_device_context, base);
+	struct bcm2835_isp_params_context *context =
+		container_of_const(vdev_context, struct bcm2835_isp_params_context,
+				   vdev_context);
+
+	vb2_queue_release(&vdev_context->queue);
+	video_device_cleanup_context(vdev_context);
+	kfree(context);
+}
+
+static int
+bcm2835_isp_params_bound_context(struct media_device_context *mdev_ctx,
+				 struct media_entity_context *ctx)
+{
+	struct bcm2835_isp_params_context *context =
+		(struct bcm2835_isp_params_context *)ctx;
+	struct bcm2835_isp_media_context *mdev_context =
+		(struct bcm2835_isp_media_context *)mdev_ctx;
+	struct mmal_parameter_isp_parameters mmal_param = { 0 };
+	int ret;
+
+	context->port = &mdev_context->component->input[0];
+
+	/* Test if the firmware supports a combined parameter buffer */
+	ret = vchiq_mmal_port_parameter_set(mdev_context->mmal_instance,
+					    context->port,
+					    MMAL_PARAMETER_ISP_SETTINGS,
+					    &mmal_param, sizeof(mmal_param));
+	if (ret) {
+		dev_err(context->params->dev,
+			"Please update to the latest firmware\n"
+			"\tMMAL_PARAMETER_ISP_SETTINGS failed with err %d\n",
+			ret);
+		return -EINVAL;
+	}
+
+	return 0;
+}
+
+static const struct media_entity_operations bcm2835_isp_params_entity_ops = {
+	.alloc_context = bcm2835_isp_params_alloc_context,
+	.destroy_context = bcm2835_isp_params_destroy_context,
+	.bound = bcm2835_isp_params_bound_context,
+};
+
 struct bcm2835_isp_params *
 bcm2835_isp_params_register(struct v4l2_device *v4l2_dev, struct device *dev,
-			    struct vchiq_mmal_instance *mmal_instance,
-			    struct vchiq_mmal_port *port, int video_nr)
+			    int video_nr)
 {
-	struct mmal_parameter_isp_parameters mmal_param = { 0 };
 	struct bcm2835_isp_params *params;
 	struct video_device *vdev;
-	struct vb2_queue *q;
 	int ret;
 
 	params = devm_kzalloc(dev, sizeof(*params), GFP_KERNEL);
@@ -411,41 +529,8 @@ bcm2835_isp_params_register(struct v4l2_device *v4l2_dev, struct device *dev,
 
 	params->dev = dev;
 	params->v4l2_dev = v4l2_dev;
-	params->mmal_instance = mmal_instance;
-	params->port = port;
-
-	/* Test if the firmware supports a combined parameter buffer */
-	ret = vchiq_mmal_port_parameter_set(params->mmal_instance,
-					    params->port,
-					    MMAL_PARAMETER_ISP_SETTINGS,
-					    &mmal_param, sizeof(mmal_param));
-	if (ret) {
-		dev_err(dev, "Please update to the latest firmware\n"
-			"\tMMAL_PARAMETER_ISP_SETTINGS failed with err %d\n",
-			ret);
-		return ERR_PTR(-EINVAL);
-	}
 
 	mutex_init(&params->lock);
-
-	/* Initialize vb2 queue */
-	q = &params->queue;
-	q->type = V4L2_BUF_TYPE_META_OUTPUT;
-	q->io_modes = VB2_MMAP | VB2_DMABUF;
-	q->drv_priv = params;
-	q->ops = &bcm2835_isp_params_vb2_ops;
-	q->mem_ops = &vb2_dma_contig_memops;
-	q->buf_struct_size = sizeof(struct bcm2835_isp_params_buffer);
-	q->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_COPY;
-	q->dev = dev;
-	q->lock = &params->lock;
-
-	ret = vb2_queue_init(q);
-	if (ret) {
-		dev_err(dev, "Failed to init params vb2 queue\n");
-		mutex_destroy(&params->lock);
-		return ERR_PTR(ret);
-	}
 
 	/* Initialize video device */
 	vdev = &params->vdev;
@@ -454,16 +539,16 @@ bcm2835_isp_params_register(struct v4l2_device *v4l2_dev, struct device *dev,
 	vdev->ioctl_ops = &bcm2835_isp_params_ioctl_ops;
 	vdev->minor = -1;
 	vdev->release = video_device_release_empty;
-	vdev->queue = q;
 	vdev->lock = &params->lock;
 	vdev->v4l2_dev = v4l2_dev;
 	vdev->vfl_dir = VFL_DIR_TX;
 	snprintf(vdev->name, sizeof(vdev->name), "%s", BCM2835_ISP_PARAMS_NAME);
 
+	vdev->entity.ops = &bcm2835_isp_params_entity_ops;
+
 	params->pad.flags = MEDIA_PAD_FL_SOURCE;
 	ret = media_entity_pads_init(&vdev->entity, 1, &params->pad);
 	if (ret) {
-		vb2_queue_release(q);
 		mutex_destroy(&params->lock);
 		return ERR_PTR(ret);
 	}
@@ -474,7 +559,6 @@ bcm2835_isp_params_register(struct v4l2_device *v4l2_dev, struct device *dev,
 	if (ret) {
 		dev_err(dev, "Failed to register params device node\n");
 		media_entity_cleanup(&vdev->entity);
-		vb2_queue_release(q);
 		mutex_destroy(&params->lock);
 		return ERR_PTR(ret);
 	}
@@ -492,7 +576,7 @@ void bcm2835_isp_params_unregister(struct bcm2835_isp_params *params)
 
 	dev_dbg(params->dev, "Unregistering params device node\n");
 
-	vb2_video_unregister_device(&params->vdev);
+	video_unregister_device(&params->vdev);
 	media_entity_cleanup(&params->vdev.entity);
 	mutex_destroy(&params->lock);
 }
@@ -502,15 +586,23 @@ void bcm2835_isp_params_unregister(struct bcm2835_isp_params *params)
  * the lens shading table.
  * Pass a null handle to remove that reference.
  */
-int bcm2835_isp_params_drop_ls_ref(struct bcm2835_isp_params *params)
+int bcm2835_isp_params_drop_ls_ref(struct media_device_context *mdev_context,
+				   struct bcm2835_isp_params *params)
 {
+	struct bcm2835_isp_params_context *context __free(video_device_context_put) =
+		(struct bcm2835_isp_params_context *)
+		video_device_context_get(mdev_context, &params->vdev);
+
 	struct bcm2835_isp_lens_shading ls = {
 		/* Must set a valid grid size for the FW */
 		.grid_cell_size = 16,
 	};
+	int ret;
 
-	params->last_ls_dmabuf = NULL;
+	context->last_ls_dmabuf = NULL;
 
-	return isp_set_param(params, MMAL_PARAMETER_LENS_SHADING_OVERRIDE, &ls,
-			     sizeof(ls));
+	ret = isp_set_param(context, MMAL_PARAMETER_LENS_SHADING_OVERRIDE, &ls,
+			    sizeof(ls));
+
+	return ret;
 }

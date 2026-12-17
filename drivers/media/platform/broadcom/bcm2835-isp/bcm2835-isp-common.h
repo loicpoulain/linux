@@ -20,29 +20,42 @@
 
 struct dma_buf;
 
+struct bcm2835_isp_media_context {
+	struct media_device_context mdev_context;
+
+	struct vchiq_mmal_instance *mmal_instance;
+	struct vchiq_mmal_component *component;
+	atomic_t num_streaming;
+};
+
+static struct bcm2835_isp_media_context *
+bcm2835_isp_media_context(struct media_device_context *mdev_context)
+{
+	return container_of_const(mdev_context,
+				  struct bcm2835_isp_media_context,
+				  mdev_context);
+}
+
 struct bcm2835_isp_params {
 	struct device *dev;
 	struct v4l2_device *v4l2_dev;
-	struct vchiq_mmal_instance *mmal_instance;
-	struct vchiq_mmal_port *port;
 
 	struct video_device vdev;
-	struct media_pad pad;
-	struct vb2_queue queue;
-	struct mutex lock; /* params node vdev lock */
 
-	/* Lens shading state */
-	struct dma_buf *last_ls_dmabuf;
+	struct media_pad pad;
+	struct mutex lock; /* params node vdev lock */
 };
+
+struct bcm2835_isp_params_context;
 
 struct bcm2835_isp_params *
 bcm2835_isp_params_register(struct v4l2_device *v4l2_dev, struct device *dev,
-			    struct vchiq_mmal_instance *mmal_instance,
-			    struct vchiq_mmal_port *port, int video_nr);
+			    int video_nr);
 
 void bcm2835_isp_params_unregister(struct bcm2835_isp_params *params);
 
-int bcm2835_isp_params_drop_ls_ref(struct bcm2835_isp_params *params);
+int bcm2835_isp_params_drop_ls_ref(struct media_device_context *mdev_context,
+				   struct bcm2835_isp_params *params);
 
 int bcm2835_isp_node_querycap(struct file *file, void *priv,
 			      struct v4l2_capability *cap);
